@@ -10,6 +10,9 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
 
+## What's New in v1.1.1
+- **Improved Scientific-Name Pronunciation Engine**: Upgraded the offline IPA phonemizer to a 2-pass stress-aware G2P pipeline with rhythmic secondary stress (`ˌ`), Anglicized long/short/reduced vowel rules, ~70 Greek/Latin combining prefixes, expanded taxonomic suffixes (`-ota`, `-virus`/`-viridae`, `-iformes`, `-optera`, `-ophilus`, `-bacterium`, common Latin epithets, non-silent final `-e`), and fixes for initial `y`, `gu`/`ngu`, Greek `sch`, and 3-character Greek onset clusters.
+
 ## What's New in v1.1.0
 - **Neural Scientific-Name Pronunciation**: Added a speaker button next to each taxon's scientific name powered by offline **KittenTTS Nano** (`kitten-nano-en-v0_2-fp16`, downloaded once on demand) with an Anglicized Latin/Greek IPA phonemizer, background synthesis isolate, in-memory WAV cache, and automatic `flutter_tts` fallback.
 - **Direct NCBI Taxonomy Links**: Added one-click links to the official NCBI Datasets Taxonomy page (`datasets/taxonomy/<taxId>`) alongside Google Search and Gemini on every taxon page, search result, and mobile quick bar.

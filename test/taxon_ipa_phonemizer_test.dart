@@ -196,6 +196,170 @@ void main() {
       _expectValidKittenIpa(aeromonas);
     });
 
+    test('applies 2-pass stress-aware vowel quality, schwa reduction, '
+        'hiatus lengthening, and secondary stress', () {
+      // Stressed open penultimate vowels take Anglicized long values.
+      expect(phonemizeScientificNameToKittenIpa('Pinus'), 'pˈaɪnəs');
+      expect(phonemizeScientificNameToKittenIpa('Ficus'), 'fˈaɪkəs');
+      expect(phonemizeScientificNameToKittenIpa('Beta'), 'bˈiːtə');
+      expect(phonemizeScientificNameToKittenIpa('Solanum'), 'soʊlˈeɪnəm');
+
+      // Word-final -er / -or / -ar reduce cleanly to /ɚ/.
+      expect(phonemizeScientificNameToKittenIpa('Acer'), 'ˈeɪsɚ');
+      expect(phonemizeScientificNameToKittenIpa('Piper'), 'pˈaɪpɚ');
+      expect(phonemizeScientificNameToKittenIpa('Minor'), 'mˈaɪnɚ');
+      expect(phonemizeScientificNameToKittenIpa('Major'), 'mˈeɪʤɚ');
+      expect(phonemizeScientificNameToKittenIpa('Cancer'), 'kˈænsɚ');
+
+      // Unstressed open `a` reduces to schwa, and long words get secondary stress.
+      final salamandra = phonemizeScientificNameToKittenIpa('Salamandra');
+      expect(salamandra, 'sˌæləmˈændɹə');
+      _expectValidKittenIpa(salamandra);
+
+      final enterobacteriaceae = phonemizeScientificNameToKittenIpa(
+        'Enterobacteriaceae',
+      );
+      expect(enterobacteriaceae, contains('ˌ'));
+      expect(enterobacteriaceae, endsWith('ˈeɪsiːiː'));
+      _expectValidKittenIpa(enterobacteriaceae);
+
+      // Antepenult before consonant + hiatus (-ia/-ium): o/a lengthen, i stays short.
+      expect(phonemizeScientificNameToKittenIpa('Magnolia'), 'mæɡnˈoʊliə');
+      expect(phonemizeScientificNameToKittenIpa('Geranium'), 'ʤɪɹˈeɪniəm');
+      expect(phonemizeScientificNameToKittenIpa('Delphinium'), 'dɛlfˈɪniəm');
+
+      // Stressed e before single r + i -> /ɪɹi/.
+      expect(phonemizeScientificNameToKittenIpa('Listeria'), 'lɪstˈɪɹiə');
+    });
+
+    test('handles expanded taxonomic suffixes, adjectival epithets, '
+        'combining prefixes, and final -e', () {
+      // Modern prokaryotic phyla (-ota), viruses, orders, and compound roots.
+      final bacillota = phonemizeScientificNameToKittenIpa('Bacillota');
+      expect(bacillota, endsWith('ˈoʊtə'));
+      expect(bacillota, contains('ˌ'));
+      _expectValidKittenIpa(bacillota);
+
+      final pseudomonadota = phonemizeScientificNameToKittenIpa(
+        'Pseudomonadota',
+      );
+      expect(pseudomonadota, startsWith('sˌuːdoʊ'));
+      expect(pseudomonadota, endsWith('ˈoʊtə'));
+      _expectValidKittenIpa(pseudomonadota);
+
+      expect(
+        phonemizeScientificNameToKittenIpa('Lentivirus'),
+        endsWith('vˈaɪɹəs'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Coronaviridae'),
+        endsWith('vˈɪɹɪdiː'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Passeriformes'),
+        endsWith('ɪfˈɔːɹmiːz'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Lepidoptera'),
+        endsWith('ˈɑːptəɹə'),
+      );
+      expect(phonemizeScientificNameToKittenIpa('Diptera'), 'dˈɪptəɹə');
+      expect(
+        phonemizeScientificNameToKittenIpa('Streptomyces'),
+        'stɹˌɛptoʊmˈaɪsiːz',
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Thermophilus'),
+        'θɜːɹmˈɑːfɪləs',
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Haemophilus'),
+        'hiːmˈɑːfɪləs',
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Microbacterium'),
+        'mˌaɪkɹoʊbæktˈɪɹiəm',
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Cyanobacteria'),
+        'sˌaɪənoʊbæktˈɪɹiə',
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Spirochaetota'),
+        startsWith('spˌaɪɹoʊ'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('Rhizobium'),
+        startsWith('ɹaɪz'),
+      );
+
+      // Common Latin adjectival epithets and non-silent final -e.
+      expect(
+        phonemizeScientificNameToKittenIpa('africanus'),
+        endsWith('ˈeɪnəs'),
+      );
+      expect(phonemizeScientificNameToKittenIpa('marinus'), endsWith('ˈaɪnəs'));
+      expect(
+        phonemizeScientificNameToKittenIpa('spinosus'),
+        endsWith('ˈoʊsəs'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('maculata'),
+        endsWith('ˈeɪtə'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('officinalis'),
+        endsWith('ˈeɪlɪs'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('officinale'),
+        endsWith('ˈeɪli'),
+      );
+      expect(
+        phonemizeScientificNameToKittenIpa('vulgaris'),
+        endsWith('ˈɛɹɪs'),
+      );
+      expect(phonemizeScientificNameToKittenIpa('vulgare'), endsWith('ˈɛɹi'));
+      expect(phonemizeScientificNameToKittenIpa('commune'), endsWith('i'));
+      expect(
+        phonemizeScientificNameToKittenIpa('coralloides'),
+        endsWith('ˈɔɪdiːz'),
+      );
+    });
+
+    test('fixes initial y, gu/ngu labiovelars, Greek sch, and 3-char '
+        'digraph+liquid onset clusters', () {
+      // Initial y + vowel -> consonant /j/ (not /aɪ/).
+      final yersinia = phonemizeScientificNameToKittenIpa('Yersinia');
+      expect(yersinia, startsWith('j'));
+      expect(yersinia, 'jɜːɹsˈɪniə');
+      expect(phonemizeScientificNameToKittenIpa('Yucca'), 'jˈʌkə');
+
+      // gu / ngu + a/e/i/o -> /ɡw/ / /ŋɡw/.
+      expect(phonemizeScientificNameToKittenIpa('Anguilla'), 'æŋɡwˈɪlə');
+      expect(
+        phonemizeScientificNameToKittenIpa('Sanguinaria'),
+        contains('ŋɡw'),
+      );
+      expect(phonemizeScientificNameToKittenIpa('Iguana'), contains('ɡw'));
+
+      // Greek sch -> /sk/ while German Escherichia stays /ʃ/.
+      final schistosoma = phonemizeScientificNameToKittenIpa('Schistosoma');
+      expect(schistosoma, startsWith('sk'));
+      expect(schistosoma, endsWith('sˈoʊmə'));
+      expect(
+        phonemizeScientificNameToKittenIpa('Schizophyllum'),
+        'skˌɪzoʊfˈɪləm',
+      );
+      expect(phonemizeScientificNameToKittenIpa('Escherichia'), 'ˌɛʃɚˈɪkiə');
+
+      // 3-char Greek onset clusters (chr, phr, thr, chl, phl) keep prior vowel open.
+      final achromobacter = phonemizeScientificNameToKittenIpa('Achromobacter');
+      expect(achromobacter, startsWith('əkɹ'));
+      expect(achromobacter, endsWith('bˈæktɚ'));
+      _expectValidKittenIpa(achromobacter);
+    });
+
     test('validates all outputs across diverse scientific names and enforces '
         '380-rune cap', () {
       const diverseNames = [
