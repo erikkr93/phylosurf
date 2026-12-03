@@ -1,6 +1,7 @@
 param(
     [switch]$Rebuild,
-    [string]$FlutterBin = ""
+    [string]$FlutterBin = "",
+    [switch]$IncludeTtsLab
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +18,14 @@ if (-not $FlutterBin) {
     }
 }
 
+# Ensure WinGet-installed nuget.exe (required by flutter_tts on Windows) is on PATH.
+if (-not (Get-Command nuget -ErrorAction SilentlyContinue)) {
+    $wingetLinks = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"
+    if (Test-Path (Join-Path $wingetLinks "nuget.exe")) {
+        $env:PATH = "$wingetLinks;$env:PATH"
+    }
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PubspecPath = Join-Path $RepoRoot "pubspec.yaml"
 $ReleaseDir = Join-Path $RepoRoot "build\windows\x64\runner\Release"
@@ -28,8 +37,8 @@ $versionMatch = Select-String -Path $PubspecPath -Pattern '^\s*version:\s*([^\s+
 $AppVersion = if ($versionMatch) { $versionMatch.Matches[0].Groups[1].Value } else { "1.0.0" }
 
 if ($Rebuild -or -not (Test-Path (Join-Path $ReleaseDir "phylosurf.exe"))) {
-    Write-Host "Building Flutter Windows release..." -ForegroundColor Cyan
-    & $FlutterBin build windows --release
+    Write-Host "Building Flutter Windows release (main app)..." -ForegroundColor Cyan
+    & $FlutterBin build windows --release -t lib\main.dart
     if ($LASTEXITCODE -ne 0) {
         throw "Flutter build failed with exit code $LASTEXITCODE"
     }
@@ -85,6 +94,12 @@ if ($LASTEXITCODE -ne 0) {
 
 # Clean up staging folder so dist/ only contains final distributables
 Remove-Item -Recurse -Force $StageDir
+
+if ($IncludeTtsLab) {
+    Write-Host ""
+    Write-Host "Building standalone TTS Validation Lab binary..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot "build_tts_lab_windows.ps1") -Mode Release -FlutterBin $FlutterBin
+}
 
 Write-Host ""
 Write-Host "Distribution packages ready in ${DistDir}:" -ForegroundColor Green

@@ -194,6 +194,127 @@ List<int> phonemizeScientificNameToKittenCodepoints(String scientificName) {
   return phonemizeScientificNameToKittenIpa(scientificName).runes.toList();
 }
 
+/// Ensures [codepoints] ends with sentence-final punctuation (`.`, token `4`)
+/// so StyleTTS2/KittenTTS models close the utterance cleanly without abrupt
+/// end-of-sequence pops.
+///
+/// Returns an empty list for empty input, preserves existing terminal
+/// punctuation (`.`, `!`, `?`, `…`), and respects [_kMaxKittenIpaRunes].
+List<int> withKittenTerminalPunctuation(List<int> codepoints) {
+  if (codepoints.isEmpty) {
+    return const <int>[];
+  }
+  const period = 0x002E; // '.'
+  const terminalPunctuation = <int>{
+    0x002E, // '.'
+    0x0021, // '!'
+    0x003F, // '?'
+    0x2026, // '…'
+  };
+  if (terminalPunctuation.contains(codepoints.last)) {
+    return List<int>.from(codepoints, growable: false);
+  }
+  if (codepoints.length >= _kMaxKittenIpaRunes) {
+    return <int>[...codepoints.take(_kMaxKittenIpaRunes - 1), period];
+  }
+  return <int>[...codepoints, period];
+}
+
+/// Returns `true` when the `ch` digraph at [chIndex] in [lowerWord] belongs to
+/// a modern English or geographic eponym/toponym where `/tʃ/` ("ch" as in
+/// *cheese*) is standard rather than Classical Greek `χ` (`/k/`).
+bool isEnglishAffricateChAt(String lowerWord, int chIndex) {
+  if (chIndex < 0 || chIndex + 2 > lowerWord.length) {
+    return false;
+  }
+  if (lowerWord.codeUnitAt(chIndex) != 0x63 || // 'c'
+      lowerWord.codeUnitAt(chIndex + 1) != 0x68) {
+    return false;
+  }
+
+  // `tch` (e.g. fletcheri, mitchellii) is always /tʃ/.
+  if (chIndex > 0 && lowerWord.codeUnitAt(chIndex - 1) == 0x74) {
+    return true;
+  }
+
+  final tail = lowerWord.substring(chIndex);
+
+  // English-only vowel/glide digraphs after `ch` never occur in Greek `χ` roots.
+  for (final pattern in _nonGreekChTails) {
+    if (tail.startsWith(pattern)) {
+      return true;
+    }
+  }
+
+  // Word-initial English eponyms and geographic stems (kept anchored at 0 so
+  // Greek medial/final roots like `echin-` and `-chus` remain /k/).
+  if (chIndex == 0) {
+    for (final prefix in _nonGreekInitialChPrefixes) {
+      if (tail.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+
+  // Specific medial/compound English and geographic stems.
+  if (chIndex >= 4 && lowerWord.startsWith('church', chIndex - 4)) {
+    return true;
+  }
+  if (chIndex >= 4 && lowerWord.startsWith('chinchill', chIndex - 4)) {
+    return true;
+  }
+  if (chIndex >= 2 && lowerWord.startsWith('richard', chIndex - 2)) {
+    return true;
+  }
+  if (chIndex >= 4 && lowerWord.startsWith('blanch', chIndex - 4)) {
+    return true;
+  }
+  if (chIndex >= 3 && lowerWord.startsWith('manchur', chIndex - 3)) {
+    return true;
+  }
+  if (chIndex >= 2 && lowerWord.startsWith('sichuan', chIndex - 2)) {
+    return true;
+  }
+  if (chIndex >= 2 && lowerWord.startsWith('incheon', chIndex - 2)) {
+    return true;
+  }
+
+  return false;
+}
+
+const List<String> _nonGreekChTails = [
+  'chee',
+  'choo',
+  'chew',
+  'chow',
+  'chang',
+  'chez',
+];
+
+const List<String> _nonGreekInitialChPrefixes = [
+  'chu',
+  'chap',
+  'chamb',
+  'chandl',
+  'charl',
+  'chase',
+  'chat',
+  'chav',
+  'chey',
+  'chib',
+  'chih',
+  'child',
+  'chin',
+  'chilen',
+  'chiap',
+  'chish',
+  'choco',
+  'choi',
+  'chong',
+  'cheng',
+  'cheni',
+];
+
 List<String> _phonemizeSegment(String segment) {
   final hasDigit = _digitPattern.hasMatch(segment);
   if (hasDigit) {
@@ -270,9 +391,16 @@ String _assembleAndFilter(List<String> words) {
   return kept.join(' ').trim();
 }
 
+/// Replaces untrained IPA affricate ligatures (`ʧ` U+02A7, `ʤ` U+02A4) with the
+/// two-character `espeak-ng` sequences (`tʃ`, `dʒ`) that KittenTTS was trained on.
+String normalizeKittenIpaAffricates(String ipa) {
+  return ipa.replaceAll('ʧ', 'tʃ').replaceAll('ʤ', 'dʒ');
+}
+
 String _filterValidRunes(String input) {
+  final normalized = normalizeKittenIpaAffricates(input);
   final buffer = StringBuffer();
-  for (final rune in input.runes) {
+  for (final rune in normalized.runes) {
     if (kKittenValidTokenCodepoints.contains(rune)) {
       buffer.writeCharCode(rune);
     }
@@ -329,8 +457,8 @@ String _phonemizeLatinateWord(String lowerWord) {
   }
 
   // 3. Match a Greek/Latin combining prefix when it fits cleanly inside the
-  //    stem (either filling the entire stem before a taxonomic suffix, or
-  //    leaving at least 2 stem characters for the following root).
+  //    stem (filling the stem before a suffix, leaving >= 1 consonant before a
+  //    final ending like Rhizopus/Pteropus, or leaving >= 2 stem characters).
   _PrefixIpaRule? matchedPrefix;
   var stemStart = 0;
   for (final rule in _combiningPrefixRules) {
@@ -339,7 +467,8 @@ String _phonemizeLatinateWord(String lowerWord) {
     }
     final remainingStem = stemLength - rule.prefix.length;
     final exactBeforeSuffix = remainingStem == 0 && matchedSuffix != null;
-    if (exactBeforeSuffix || remainingStem >= 2) {
+    final hasEndingAfterPrefix = remainingStem >= 1 && matchedEnding != null;
+    if (exactBeforeSuffix || hasEndingAfterPrefix || remainingStem >= 2) {
       matchedPrefix = rule;
       stemStart = rule.prefix.length;
       break;
@@ -363,7 +492,18 @@ String _phonemizeLatinateWord(String lowerWord) {
   // 5. Pass 1: Build abstract token list (prefix + stem + optional ending).
   final tokens = <_PhonemeToken>[];
   if (matchedPrefix != null) {
-    tokens.addAll(matchedPrefix.tokens);
+    final prefixTokens = matchedPrefix.tokens;
+    if (prefixTokens.isNotEmpty &&
+        prefixTokens.last.vowelKind == _VowelKind.linkingO &&
+        _isFollowedByConsonantPlusHiatus(
+          word,
+          matchedPrefix.prefix.length - 1,
+        )) {
+      tokens.addAll(prefixTokens.sublist(0, prefixTokens.length - 1));
+      tokens.add(const _PhonemeToken.fixedVowel('oʊ'));
+    } else {
+      tokens.addAll(prefixTokens);
+    }
   }
 
   if (stemStart < stemLength) {
@@ -373,6 +513,7 @@ String _phonemizeLatinateWord(String lowerWord) {
         stemStart,
         stemLength,
         matchedSuffix: matchedSuffix,
+        matchedEnding: matchedEnding,
       ),
     );
   }
@@ -441,6 +582,7 @@ List<_PhonemeToken> _convertStemToTokens(
   int startOffset,
   int stemLength, {
   _SuffixIpaRule? matchedSuffix,
+  _EndingIpaRule? matchedEnding,
 }) {
   final tokens = <_PhonemeToken>[];
   var i = startOffset;
@@ -459,6 +601,49 @@ List<_PhonemeToken> _convertStemToTokens(
       continue;
     }
 
+    // Intervocalic y before a/o/u acts as consonant /j/ (e.g. hayashii,
+    // kobayashii, miyazaki, koyamai, papaya).
+    if (i > 0 &&
+        ch == 'y' &&
+        _isVowelChar(fullWord[i - 1]) &&
+        i + 1 < fullWord.length &&
+        (fullWord[i + 1] == 'a' ||
+            fullWord[i + 1] == 'o' ||
+            fullWord[i + 1] == 'u')) {
+      tokens.add(const _PhonemeToken.consonant('j'));
+      i += 1;
+      continue;
+    }
+
+    // English eponym stem `cheese-` / `chees-` (e.g. cheesemanii, cheesmaniae)
+    // retains /tʃ/, long /iː/, voiced /z/, and silent `e`.
+    if (i == 0 && remaining >= 6 && fullWord.startsWith('cheese', i)) {
+      tokens.add(const _PhonemeToken.consonant('tʃ'));
+      tokens.add(const _PhonemeToken.fixedVowel('iː', isHeavy: true));
+      tokens.add(const _PhonemeToken.consonant('z'));
+      i += 6;
+      continue;
+    }
+    if (i == 0 && remaining >= 5 && fullWord.startsWith('chees', i)) {
+      tokens.add(const _PhonemeToken.consonant('tʃ'));
+      tokens.add(const _PhonemeToken.fixedVowel('iː', isHeavy: true));
+      tokens.add(const _PhonemeToken.consonant('z'));
+      i += 5;
+      continue;
+    }
+
+    // 4- and 5-character German affricate clusters (`dtsch`, `tsch`)
+    if (remaining >= 5 && fullWord.startsWith('dtsch', i)) {
+      tokens.add(const _PhonemeToken.consonant('tʃ'));
+      i += 5;
+      continue;
+    }
+    if (remaining >= 4 && fullWord.startsWith('tsch', i)) {
+      tokens.add(const _PhonemeToken.consonant('tʃ'));
+      i += 4;
+      continue;
+    }
+
     // 3-character clusters
     if (remaining >= 3) {
       final tri = fullWord.substring(i, i + 3);
@@ -470,13 +655,11 @@ List<_PhonemeToken> _convertStemToTokens(
         continue;
       }
       if (tri == 'sch') {
-        // Greek biological names use /sk/ (Schistosoma, Schizophyllum);
-        // German eponyms such as Escherichia are handled in _knownWordIpa.
-        if (i + 3 < fullWord.length && fullWord[i + 3] == 'w') {
-          tokens.add(const _PhonemeToken.consonant('ʃ'));
-        } else {
-          tokens.add(const _PhonemeToken.consonant('sk'));
-        }
+        tokens.add(
+          _PhonemeToken.consonant(
+            _isGermanShContext(fullWord, i) ? 'ʃ' : 'sk',
+          ),
+        );
         i += 3;
         continue;
       }
@@ -487,7 +670,36 @@ List<_PhonemeToken> _convertStemToTokens(
         continue;
       }
       if (tri == 'tch') {
-        tokens.add(const _PhonemeToken.consonant('ʧ'));
+        tokens.add(const _PhonemeToken.consonant('tʃ'));
+        i += 3;
+        continue;
+      }
+      // French `eau` -> /oʊ/ (e.g. beaumontii, rousseaui, moreaui).
+      if (tri == 'eau') {
+        tokens.add(const _PhonemeToken.fixedVowel('oʊ', isHeavy: true));
+        i += 3;
+        continue;
+      }
+      // German umlaut `aeu` -> /ɔɪ/ (e.g. Gaeumannomyces; -aeus splits -us).
+      if (tri == 'aeu') {
+        tokens.add(const _PhonemeToken.fixedVowel('ɔɪ', isHeavy: true));
+        i += 3;
+        continue;
+      }
+      // English `igh` before t or stem end -> /aɪ/ (wrightii, knightii, wightii).
+      if (tri == 'igh' &&
+          (i + 3 >= stemLength || fullWord[i + 3] == 't')) {
+        tokens.add(const _PhonemeToken.fixedVowel('aɪ', isHeavy: true));
+        i += 3;
+        continue;
+      }
+      // Latin `-aica/-aicus/-aicum` splits hiatus `a-i` (pyrenaica, judaica).
+      if (tri == 'aic' &&
+          i + 3 < fullWord.length &&
+          (fullWord[i + 3] == 'a' || fullWord[i + 3] == 'u')) {
+        tokens.add(const _PhonemeToken.fixedVowel('eɪ', isHeavy: true));
+        tokens.add(const _PhonemeToken.fixedVowel('ɪ'));
+        tokens.add(const _PhonemeToken.consonant('k'));
         i += 3;
         continue;
       }
@@ -497,18 +709,30 @@ List<_PhonemeToken> _convertStemToTokens(
     if (remaining >= 2) {
       final di = fullWord.substring(i, i + 2);
 
-      // Labiovelar gu + a/e/i/o -> /ɡw/ (e.g. Iguana, Sanguinaria, Anguilla).
+      // Labiovelar gu + vowel vs silent-u gu + e/i (guineensis, rodriguezii)
+      // and German guenth- (where `g` + German `ue` -> /ɡuː/).
       if (di == 'gu' &&
           i + 2 < fullWord.length &&
-          _isNonUVowelChar(fullWord[i + 2])) {
-        tokens.add(const _PhonemeToken.consonant('ɡw'));
+          _isNonUVowelChar(fullWord[i + 2]) &&
+          !fullWord.startsWith('guenth', i)) {
+        final nextChar = fullWord[i + 2];
+        if ((nextChar == 'e' || nextChar == 'i') &&
+            _isSilentUGuContext(fullWord, i)) {
+          tokens.add(const _PhonemeToken.consonant('ɡ'));
+        } else {
+          tokens.add(const _PhonemeToken.consonant('ɡw'));
+        }
         i += 2;
         continue;
       }
 
       // Consonant digraphs
       if (di == 'ch') {
-        tokens.add(const _PhonemeToken.consonant('k'));
+        tokens.add(
+          _PhonemeToken.consonant(
+            isEnglishAffricateChAt(fullWord, i) ? 'tʃ' : 'k',
+          ),
+        );
         i += 2;
         continue;
       }
@@ -518,7 +742,8 @@ List<_PhonemeToken> _convertStemToTokens(
         continue;
       }
       if (di == 'th') {
-        tokens.add(const _PhonemeToken.consonant('θ'));
+        final isThai = i == 0 && fullWord.startsWith('thailand');
+        tokens.add(_PhonemeToken.consonant(isThai ? 't' : 'θ'));
         i += 2;
         continue;
       }
@@ -552,9 +777,42 @@ List<_PhonemeToken> _convertStemToTokens(
         i += 2;
         continue;
       }
+      if (di == 'wr' && fullWord.startsWith('wright', i)) {
+        tokens.add(const _PhonemeToken.consonant('ɹ'));
+        i += 2;
+        continue;
+      }
+      if (di == 'dt') {
+        tokens.add(const _PhonemeToken.consonant('t'));
+        i += 2;
+        continue;
+      }
+      if (di == 'tz') {
+        tokens.add(const _PhonemeToken.consonant('ts'));
+        i += 2;
+        continue;
+      }
+      if (di == 'zh') {
+        tokens.add(const _PhonemeToken.consonant('dʒ'));
+        i += 2;
+        continue;
+      }
+      if (di == 'gg' && _isFrontVowelAt(fullWord, i + 2)) {
+        tokens.add(const _PhonemeToken.consonant('ɡ'));
+        i += 2;
+        continue;
+      }
       if (di == 'ng') {
-        if (_isFrontVowelAt(fullWord, i + 2)) {
-          tokens.add(const _PhonemeToken.consonant('nʤ'));
+        if (_isEponymNgContext(
+          fullWord,
+          i,
+          stemLength,
+          matchedSuffix: matchedSuffix,
+          matchedEnding: matchedEnding,
+        )) {
+          tokens.add(const _PhonemeToken.consonant('ŋ'));
+        } else if (_isFrontVowelAt(fullWord, i + 2)) {
+          tokens.add(const _PhonemeToken.consonant('ndʒ'));
         } else {
           tokens.add(const _PhonemeToken.consonant('ŋɡ'));
         }
@@ -573,19 +831,36 @@ List<_PhonemeToken> _convertStemToTokens(
       }
 
       // Vowel digraphs & diphthongs
-      if (di == 'ae') {
+      if (di == 'aa') {
+        tokens.add(const _PhonemeToken.fixedVowel('ɑː', isHeavy: true));
+        i += 2;
+        continue;
+      }
+      if (di == 'ii') {
         tokens.add(const _PhonemeToken.fixedVowel('iː', isHeavy: true));
         i += 2;
         continue;
       }
-      if (di == 'oe') {
+      if (di == 'ae' && !fullWord.startsWith('ll', i + 2)) {
+        tokens.add(const _PhonemeToken.fixedVowel('iː', isHeavy: true));
+        i += 2;
+        continue;
+      }
+      if (di == 'oe' && !(i > 0 && fullWord.startsWith('poet', i - 1))) {
         final isFinalInWord = (i + 2) >= fullWord.length;
+        final isGermanOe =
+            fullWord.startsWith('h', i + 2) || _isGermanOeStem(fullWord, i);
         tokens.add(
           _PhonemeToken.fixedVowel(
-            isFinalInWord ? 'oʊ' : 'iː',
+            (isFinalInWord || isGermanOe) ? 'oʊ' : 'iː',
             isHeavy: true,
           ),
         );
+        i += 2;
+        continue;
+      }
+      if (di == 'ue' && _isGermanUeStem(fullWord, i)) {
+        tokens.add(const _PhonemeToken.fixedVowel('uː', isHeavy: true));
         i += 2;
         continue;
       }
@@ -619,7 +894,7 @@ List<_PhonemeToken> _convertStemToTokens(
         i += 2;
         continue;
       }
-      if (di == 'ei') {
+      if (di == 'ei' && !(i >= 3 && fullWord.startsWith('osteichthy', i - 3))) {
         tokens.add(const _PhonemeToken.fixedVowel('aɪ', isHeavy: true));
         i += 2;
         continue;
@@ -630,14 +905,70 @@ List<_PhonemeToken> _convertStemToTokens(
         continue;
       }
       if (di == 'oo') {
-        tokens.add(const _PhonemeToken.fixedVowel('uː', isHeavy: true));
+        if (i == 0) {
+          // Greek word-initial oo- (`Oomycota`, `Oogonium`) is two syllables.
+          tokens.add(const _PhonemeToken.fixedVowel('oʊ', isHeavy: true));
+          tokens.add(const _PhonemeToken.fixedVowel('oʊ'));
+        } else {
+          tokens.add(const _PhonemeToken.fixedVowel('uː', isHeavy: true));
+        }
         i += 2;
         continue;
       }
       if (di == 'ai') {
+        tokens.add(
+          _PhonemeToken.fixedVowel(
+            _isAiDiphthongLongI(fullWord, i) ? 'aɪ' : 'eɪ',
+            isHeavy: true,
+          ),
+        );
+        i += 2;
+        continue;
+      }
+      if (di == 'ay' &&
+          !(i + 2 < fullWord.length &&
+              (fullWord[i + 2] == 'a' ||
+                  fullWord[i + 2] == 'o' ||
+                  fullWord[i + 2] == 'u'))) {
         tokens.add(const _PhonemeToken.fixedVowel('eɪ', isHeavy: true));
         i += 2;
         continue;
+      }
+      if (di == 'ey') {
+        final isUnstressedFinalEyI =
+            i + 2 == stemLength && matchedEnding?.ending == 'i' && i >= 3;
+        tokens.add(
+          isUnstressedFinalEyI
+              ? const _PhonemeToken.fixedVowel('i')
+              : const _PhonemeToken.fixedVowel('eɪ', isHeavy: true),
+        );
+        i += 2;
+        continue;
+      }
+      if (di == 'aw') {
+        final atEponymEnd =
+            i + 2 == stemLength &&
+            (matchedSuffix?.suffix == 'ii' || matchedEnding?.ending == 'i');
+        final beforeConsonantOrEnd =
+            i + 2 >= fullWord.length || !_isVowelChar(fullWord[i + 2]);
+        if (atEponymEnd || beforeConsonantOrEnd) {
+          tokens.add(const _PhonemeToken.fixedVowel('ɔː', isHeavy: true));
+          i += 2;
+          continue;
+        }
+      }
+      if (di == 'ow') {
+        if (i + 2 == stemLength &&
+            (matchedSuffix?.suffix == 'ii' || matchedEnding?.ending == 'i')) {
+          tokens.add(const _PhonemeToken.fixedVowel('oʊ', isHeavy: true));
+          i += 2;
+          continue;
+        }
+        if (i + 2 < fullWord.length && !_isVowelChar(fullWord[i + 2])) {
+          tokens.add(const _PhonemeToken.fixedVowel('aʊ', isHeavy: true));
+          i += 2;
+          continue;
+        }
       }
     }
 
@@ -670,6 +1001,11 @@ List<_PhonemeToken> _convertStemToTokens(
         fullWord,
         i,
       );
+      final beforeStOrSp =
+          ch == 'o' &&
+          i >= 2 &&
+          (fullWord.startsWith('st', i + 1) ||
+              fullWord.startsWith('sp', i + 1));
 
       final _VowelKind kind;
       switch (ch) {
@@ -699,6 +1035,7 @@ List<_PhonemeToken> _convertStemToTokens(
           isFollowedBySingleRAndFrontVowel: followedBySingleRAndFrontVowel,
           isFollowedBySingleRAndVowel: followedBySingleRAndVowel,
           isFollowedByCPlusHiatus: followedByCPlusHiatus,
+          isBeforeStOrSp: beforeStOrSp,
           charIndex: i,
           isStemEnd: i == stemLength - 1,
         ),
@@ -713,20 +1050,36 @@ List<_PhonemeToken> _convertStemToTokens(
         final soft = _isSofteningContextAt(fullWord, i + 1);
         tokens.add(_PhonemeToken.consonant(soft ? 's' : 'k'));
       case 'g':
-        final soft = _isFrontVowelAt(fullWord, i + 1);
-        tokens.add(_PhonemeToken.consonant(soft ? 'ʤ' : 'ɡ'));
+        final hardSuffixG =
+            (i + 1 == stemLength &&
+                (matchedSuffix?.suffix == 'ensis' ||
+                    matchedSuffix?.suffix == 'ense')) ||
+            (i + 1 == stemLength &&
+                matchedSuffix?.suffix == 'ii' &&
+                !_isGreekPterygii(fullWord, i)) ||
+            _isGermanHardGeContext(fullWord, i);
+        final soft =
+            !hardSuffixG &&
+            _isSofteningContextAt(fullWord, i + 1) &&
+            !fullWord.startsWith('gaeumann', i);
+        tokens.add(_PhonemeToken.consonant(soft ? 'dʒ' : 'ɡ'));
+      case 'h':
+        // `h` not followed by a vowel is silent (e.g. Dahlia, Ehrlichia,
+        // johnsonii, ehrenbergii, boehmii, kuehnii).
+        if (i + 1 < fullWord.length && _isVowelChar(fullWord[i + 1])) {
+          tokens.add(const _PhonemeToken.consonant('h'));
+        }
       case 'x':
         tokens.add(const _PhonemeToken.consonant('ks'));
       case 'r':
         tokens.add(const _PhonemeToken.consonant('ɹ'));
       case 'j':
-        tokens.add(const _PhonemeToken.consonant('ʤ'));
+        tokens.add(const _PhonemeToken.consonant('dʒ'));
       case 'q':
         tokens.add(const _PhonemeToken.consonant('k'));
       case 'b':
       case 'd':
       case 'f':
-      case 'h':
       case 'k':
       case 'l':
       case 'm':
@@ -744,6 +1097,175 @@ List<_PhonemeToken> _convertStemToTokens(
   }
 
   return tokens;
+}
+
+bool _isGermanShContext(String fullWord, int schIndex) {
+  // Greek `ischn-` (Ischnura, Ischnochiton) stays /sk/.
+  if (schIndex > 0 && fullWord.startsWith('ischn', schIndex - 1)) {
+    return false;
+  }
+  final after = schIndex + 3;
+  if (after >= fullWord.length) {
+    return true;
+  }
+  final next = fullWord[after];
+  if (!_isVowelChar(next)) {
+    return true;
+  }
+  if (schIndex == 0 && next == 'u') {
+    return true;
+  }
+  if (fullWord.startsWith('ae', after) ||
+      fullWord.startsWith('ii', after) ||
+      fullWord.startsWith('er', after) ||
+      fullWord.substring(after) == 'i') {
+    return true;
+  }
+  return false;
+}
+
+bool _isSilentUGuContext(String fullWord, int guIndex) {
+  if (fullWord.startsWith('guine', guIndex) ||
+      fullWord.startsWith('guerr', guIndex) ||
+      fullWord.startsWith('guev', guIndex) ||
+      fullWord.startsWith('guill', guIndex) ||
+      fullWord.startsWith('guian', guIndex)) {
+    return true;
+  }
+  if (guIndex >= 2 && fullWord.startsWith('migue', guIndex - 2)) {
+    return true;
+  }
+  if (guIndex >= 1 && fullWord.startsWith('iguez', guIndex - 1)) {
+    return true;
+  }
+  if (guIndex >= 5 && fullWord.startsWith('portugue', guIndex - 5)) {
+    return true;
+  }
+  return false;
+}
+
+bool _isEponymNgContext(
+  String fullWord,
+  int ngIndex,
+  int stemLength, {
+  _SuffixIpaRule? matchedSuffix,
+  _EndingIpaRule? matchedEnding,
+}) {
+  final after = ngIndex + 2;
+  if (after == stemLength) {
+    final suffix = matchedSuffix?.suffix;
+    if (suffix == 'ii' ||
+        suffix == 'ensis' ||
+        suffix == 'ense' ||
+        suffix == 'ana' ||
+        suffix == 'anus' ||
+        suffix == 'anum') {
+      return true;
+    }
+    if (matchedEnding?.ending == 'i') {
+      return true;
+    }
+  }
+  if (fullWord.startsWith('iae', after) ||
+      fullWord.startsWith('iana', after) ||
+      fullWord.startsWith('ianus', after) ||
+      fullWord.startsWith('ianum', after) ||
+      (ngIndex >= 2 && fullWord.startsWith('kingia', ngIndex - 2))) {
+    return true;
+  }
+  return false;
+}
+
+bool _isGreekPterygii(String fullWord, int gIndex) {
+  return gIndex >= 5 && fullWord.startsWith('pteryg', gIndex - 5);
+}
+
+bool _isGermanHardGeContext(String fullWord, int gIndex) {
+  return (gIndex >= 4 && fullWord.startsWith('krueger', gIndex - 4)) ||
+      (gIndex >= 3 && fullWord.startsWith('jaeger', gIndex - 3)) ||
+      (gIndex >= 4 && fullWord.startsWith('buerger', gIndex - 4)) ||
+      (gIndex >= 3 && fullWord.startsWith('berger', gIndex - 3)) ||
+      (gIndex >= 5 && fullWord.startsWith('schlegel', gIndex - 5)) ||
+      (gIndex >= 3 && fullWord.startsWith('jorgensen', gIndex - 3));
+}
+
+bool _isGermanUeStem(String fullWord, int ueIndex) {
+  const stems = [
+    'muell',
+    'krueg',
+    'kuehn',
+    'guenth',
+    'buerg',
+    'ruepp',
+    'tuebing',
+    'wuerzb',
+    'nuernb',
+    'zuerich',
+    'schuel',
+    'buechn',
+    'duesseld',
+    'luebeck',
+    'brueck',
+    'gruen',
+    'muehl',
+    'schuett',
+  ];
+  for (final stem in stems) {
+    final offset = stem.indexOf('ue');
+    if (ueIndex >= offset && fullWord.startsWith(stem, ueIndex - offset)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isGermanOeStem(String fullWord, int oeIndex) {
+  const stems = [
+    'koenig',
+    'schroed',
+    'schroet',
+    'moell',
+    'roem',
+    'goeth',
+    'boettg',
+    'oersted',
+    'loew',
+  ];
+  for (final stem in stems) {
+    final offset = stem.indexOf('oe');
+    if (oeIndex >= offset && fullWord.startsWith(stem, oeIndex - offset)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isAiDiphthongLongI(String fullWord, int aiIndex) {
+  const stems = [
+    'taiwan',
+    'thailand',
+    'baikal',
+    'hawai',
+    'shanghai',
+    'qinghai',
+    'hainan',
+    'hokkaido',
+    'saito',
+    'nairobi',
+    'zaire',
+    'kaiser',
+    'maier',
+    'ailur',
+    'aizo',
+    'saimir',
+  ];
+  for (final stem in stems) {
+    final offset = stem.indexOf('ai');
+    if (aiIndex >= offset && fullWord.startsWith(stem, aiIndex - offset)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 String _expectedConsonantStart(String ch) {
@@ -847,6 +1369,11 @@ String _realizeVowelToken(
   if (token.vowelKind == _VowelKind.fixed) {
     return token.ipa;
   }
+  if (token.vowelKind == _VowelKind.linkingO) {
+    return stress == _StressLevel.primary && syllablesFromEnd >= 2
+        ? 'ɑː'
+        : 'oʊ';
+  }
 
   // R-colored closed syllables (ar, er, ir, or, ur, yr before consonant or end).
   if (token.isFollowedByClosedR) {
@@ -860,6 +1387,8 @@ String _realizeVowelToken(
       case _VowelKind.u:
       case _VowelKind.y:
         return 'ɜː';
+      case _VowelKind.linkingO:
+        return 'ɔː';
       case _VowelKind.fixed:
         return token.ipa;
     }
@@ -883,6 +1412,8 @@ String _realizeVowelToken(
           return 'ʌ';
         case _VowelKind.y:
           return 'ɪ';
+        case _VowelKind.linkingO:
+          return 'ɑː';
         case _VowelKind.fixed:
           return token.ipa;
       }
@@ -902,6 +1433,9 @@ String _realizeVowelToken(
         }
         return useLong ? 'eɪ' : 'æ';
       case _VowelKind.e:
+        if (token.isFollowedByVowel) {
+          return 'i';
+        }
         if (token.isFollowedBySingleRAndFrontVowel) {
           return 'ɪ';
         }
@@ -926,6 +1460,8 @@ String _realizeVowelToken(
           return 'aɪ';
         }
         return 'ɪ';
+      case _VowelKind.linkingO:
+        return syllablesFromEnd >= 2 ? 'ɑː' : 'oʊ';
       case _VowelKind.fixed:
         return token.ipa;
     }
@@ -935,10 +1471,7 @@ String _realizeVowelToken(
   // keeping closed and hiatus vowels clear.
   switch (token.vowelKind) {
     case _VowelKind.a:
-      if (token.isClosed) {
-        return syllableRank == 0 ? 'æ' : 'ə';
-      }
-      return 'ə';
+      return token.isClosed ? 'æ' : 'ə';
     case _VowelKind.e:
       if (token.isFollowedByVowel) {
         return 'i';
@@ -950,7 +1483,7 @@ String _realizeVowelToken(
       }
       return 'ɪ';
     case _VowelKind.o:
-      if (token.isClosed) {
+      if (token.isClosed && !token.isBeforeStOrSp) {
         return 'ɑː';
       }
       return 'oʊ';
@@ -958,7 +1491,7 @@ String _realizeVowelToken(
       if (token.isClosed) {
         return 'ʌ';
       }
-      return totalSyllables >= 3 ? 'ʊ' : 'uː';
+      return (totalSyllables >= 3 && syllablesFromEnd > 0) ? 'ʊ' : 'uː';
     case _VowelKind.y:
       if (token.isClosed) {
         return 'ɪ';
@@ -967,6 +1500,8 @@ String _realizeVowelToken(
         return 'aɪ';
       }
       return 'ɪ';
+    case _VowelKind.linkingO:
+      return 'oʊ';
     case _VowelKind.fixed:
       return token.ipa;
   }
@@ -1018,7 +1553,25 @@ bool _isFollowedByClosedR(String word, int vowelIndex) {
   if (rIdx + 1 >= word.length) {
     return true;
   }
-  return !_isVowelChar(word[rIdx + 1]);
+  final afterR = word[rIdx + 1];
+  // Greek `rh` + vowel is a single onset /ɹ/ (Oncorhynchus, Bradyrhizobium).
+  if (afterR == 'h' &&
+      rIdx + 2 < word.length &&
+      _isVowelChar(word[rIdx + 2])) {
+    return false;
+  }
+  // Double `rr` (or `rrh`) before a vowel is an intervocalic geminate, not an
+  // R-colored coda (terrestris, Antirrhinum, pulcherrima, harrisii, Yarrowia).
+  if (afterR == 'r') {
+    var afterRR = rIdx + 2;
+    if (afterRR < word.length && word[afterRR] == 'h') {
+      afterRR += 1;
+    }
+    if (afterRR < word.length && _isVowelChar(word[afterRR])) {
+      return false;
+    }
+  }
+  return !_isVowelChar(afterR);
 }
 
 bool _isFollowedBySingleRAndVowel(String word, int vowelIndex) {
@@ -1127,7 +1680,7 @@ bool _isClosedSyllableAfter(String word, int vowelIndex) {
 
 enum _StressLevel { none, secondary, primary }
 
-enum _VowelKind { a, e, i, o, u, y, fixed }
+enum _VowelKind { a, e, i, o, u, y, linkingO, fixed }
 
 class _PhonemeToken {
   const _PhonemeToken.consonant(this.ipa)
@@ -1140,6 +1693,7 @@ class _PhonemeToken {
       isFollowedBySingleRAndFrontVowel = false,
       isFollowedBySingleRAndVowel = false,
       isFollowedByCPlusHiatus = false,
+      isBeforeStOrSp = false,
       charIndex = 0,
       isStemEnd = false;
 
@@ -1152,6 +1706,25 @@ class _PhonemeToken {
       isFollowedBySingleRAndFrontVowel = false,
       isFollowedBySingleRAndVowel = false,
       isFollowedByCPlusHiatus = false,
+      isBeforeStOrSp = false,
+      charIndex = 0,
+      isStemEnd = false;
+
+  /// Greek combining linking vowel `-o-`: realizes as `/oʊ/` unstressed and
+  /// short `/ɑː/` when carrying antepenultimate primary stress (Diplodocus,
+  /// Trichophyton, Phytophthora, Sulfolobus, Palaeognathae).
+  const _PhonemeToken.linkingO()
+    : ipa = '',
+      isVowel = true,
+      isHeavy = false,
+      vowelKind = _VowelKind.linkingO,
+      isClosed = false,
+      isFollowedByClosedR = false,
+      isFollowedByVowel = false,
+      isFollowedBySingleRAndFrontVowel = false,
+      isFollowedBySingleRAndVowel = false,
+      isFollowedByCPlusHiatus = false,
+      isBeforeStOrSp = false,
       charIndex = 0,
       isStemEnd = false;
 
@@ -1164,6 +1737,7 @@ class _PhonemeToken {
     required this.isFollowedBySingleRAndFrontVowel,
     required this.isFollowedBySingleRAndVowel,
     required this.isFollowedByCPlusHiatus,
+    required this.isBeforeStOrSp,
     required this.charIndex,
     required this.isStemEnd,
   }) : ipa = '',
@@ -1180,6 +1754,7 @@ class _PhonemeToken {
   final bool isFollowedBySingleRAndFrontVowel;
   final bool isFollowedBySingleRAndVowel;
   final bool isFollowedByCPlusHiatus;
+  final bool isBeforeStOrSp;
   final int charIndex;
   final bool isStemEnd;
 }
@@ -1262,8 +1837,32 @@ final List<_RegexRule> _abbreviationRules = [
     'forma specialis',
   ),
   _RegexRule(
+    RegExp(r'(?<![\w.])sp\.\s*nov\.(?!\w)', caseSensitive: false),
+    'species nova',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])gen\.\s*nov\.(?!\w)', caseSensitive: false),
+    'genus novum',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])nothosubsp\.(?!\w)', caseSensitive: false),
+    'nothosubspecies',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])nothovar\.(?!\w)', caseSensitive: false),
+    'nothovariety',
+  ),
+  _RegexRule(
     RegExp(r'(?<![\w.])(?:subsp|ssp)\.(?!\w)', caseSensitive: false),
     'subspecies',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])subgen\.(?!\w)', caseSensitive: false),
+    'subgenus',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])subfam\.(?!\w)', caseSensitive: false),
+    'subfamily',
   ),
   _RegexRule(
     RegExp(r'(?<![\w.])var\.(?!\w)', caseSensitive: false),
@@ -1293,9 +1892,30 @@ final List<_RegexRule> _abbreviationRules = [
     RegExp(r'(?<![\w.])str\.(?!\w)', caseSensitive: false),
     'strain',
   ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])pv\.(?!\w)', caseSensitive: false),
+    'pathovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])bv\.(?!\w)', caseSensitive: false),
+    'biovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])sv\.(?!\w)', caseSensitive: false),
+    'serovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])cv\.(?!\w)', caseSensitive: false),
+    'cultivar',
+  ),
+  _RegexRule(
+    RegExp(r'(?:^|\s)×(?=\s|$)'),
+    ' x ',
+  ),
 ];
 
 final List<_RegexRule> _leadingClusterRules = [
+  _RegexRule(RegExp(r'^bd(?=[aeiouy])'), 'd'),
   _RegexRule(RegExp(r'^pt(?=[aeiouy])'), 't'),
   _RegexRule(RegExp(r'^ps(?=[aeiouy])'), 's'),
   _RegexRule(RegExp(r'^cn(?=[aeiouy])'), 'n'),
@@ -1304,6 +1924,9 @@ final List<_RegexRule> _leadingClusterRules = [
   _RegexRule(RegExp(r'^pn(?=[aeiouy])'), 'n'),
   _RegexRule(RegExp(r'^gn(?=[aeiouy])'), 'n'),
   _RegexRule(RegExp(r'^rh(?=[aeiouy])'), 'r'),
+  _RegexRule(RegExp(r'^wr(?=[aeiouy])'), 'r'),
+  _RegexRule(RegExp(r'^pf(?=[aeiouy])'), 'f'),
+  _RegexRule(RegExp(r'^kn(?=igh|ow)'), 'n'),
   _RegexRule(RegExp(r'^x(?=[aeiouy])'), 'z'),
 ];
 
@@ -1316,7 +1939,7 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('ɪ'),
     _PhonemeToken.consonant('l'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('saccharo', [
     _PhonemeToken.consonant('s'),
@@ -1324,19 +1947,19 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('k'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('strepto', [
     _PhonemeToken.consonant('stɹ'),
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('pt'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('psychro', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('kɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('methano', [
     _PhonemeToken.consonant('m'),
@@ -1344,20 +1967,20 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('θ'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('erythro', [
     _PhonemeToken.fixedVowel('ɪ'),
     _PhonemeToken.consonant('ɹ'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('θɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('archaeo', [
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('ɹk'),
     _PhonemeToken.fixedVowel('i'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('cephalo', [
     _PhonemeToken.consonant('s'),
@@ -1365,45 +1988,52 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('l'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('cylindr', [
+    _PhonemeToken.consonant('s'),
+    _PhonemeToken.fixedVowel('ɪ'),
+    _PhonemeToken.consonant('l'),
+    _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
+    _PhonemeToken.consonant('ndɹ'),
   ]),
   _PrefixIpaRule('pseudo', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('uː', isHeavy: true),
     _PhonemeToken.consonant('d'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('pneumo', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('uː', isHeavy: true),
     _PhonemeToken.consonant('m'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('schizo', [
     _PhonemeToken.consonant('sk'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('z'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('sclero', [
     _PhonemeToken.consonant('skl'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('entero', [
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('nt'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('echino', [
     _PhonemeToken.fixedVowel('ɪ'),
     _PhonemeToken.consonant('k'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('hetero', [
     _PhonemeToken.consonant('h'),
@@ -1411,7 +2041,7 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('t'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('melano', [
     _PhonemeToken.consonant('m'),
@@ -1419,79 +2049,100 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('chloro', [
     _PhonemeToken.consonant('kl'),
     _PhonemeToken.fixedVowel('ɔː', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('chromo', [
     _PhonemeToken.consonant('kɹ'),
     _PhonemeToken.fixedVowel('oʊ', isHeavy: true),
     _PhonemeToken.consonant('m'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('chryso', [
     _PhonemeToken.consonant('kɹ'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('s'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('crypto', [
     _PhonemeToken.consonant('kɹ'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('pt'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('thermo', [
     _PhonemeToken.consonant('θ'),
     _PhonemeToken.fixedVowel('ɜː', isHeavy: true),
     _PhonemeToken.consonant('ɹm'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('tricho', [
     _PhonemeToken.consonant('tɹ'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('xantho', [
     _PhonemeToken.consonant('z'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('nθ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('palaeo', [
     _PhonemeToken.consonant('p'),
     _PhonemeToken.fixedVowel('eɪ', isHeavy: true),
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('i'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('pleuro', [
     _PhonemeToken.consonant('pl'),
-    _PhonemeToken.fixedVowel('ʊ', isHeavy: true),
+    _PhonemeToken.fixedVowel('uː', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('nephro', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('fɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('gnatho', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('θ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('arthro', [
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('ɹθɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('ginkgo', [
+    _PhonemeToken.consonant('ɡ'),
+    _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
+    _PhonemeToken.consonant('ŋk'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('syring', [
+    _PhonemeToken.consonant('s'),
+    _PhonemeToken.fixedVowel('ɪ'),
+    _PhonemeToken.consonant('ɹ'),
+    _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
+    _PhonemeToken.consonant('ŋɡ'),
+  ]),
+  _PrefixIpaRule('pyrami', [
+    _PhonemeToken.consonant('p'),
+    _PhonemeToken.fixedVowel('ɪ'),
+    _PhonemeToken.consonant('ɹ'),
+    _PhonemeToken.fixedVowel('æ', isHeavy: true),
+    _PhonemeToken.consonant('m'),
+    _PhonemeToken.fixedVowel('ɪ'),
   ]),
   _PrefixIpaRule('brachy', [
     _PhonemeToken.consonant('bɹ'),
@@ -1499,187 +2150,199 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('k'),
     _PhonemeToken.fixedVowel('i'),
   ]),
+  _PrefixIpaRule('pachy', [
+    _PhonemeToken.consonant('p'),
+    _PhonemeToken.fixedVowel('æ', isHeavy: true),
+    _PhonemeToken.consonant('k'),
+    _PhonemeToken.fixedVowel('ɪ'),
+  ]),
+  _PrefixIpaRule('brady', [
+    _PhonemeToken.consonant('bɹ'),
+    _PhonemeToken.fixedVowel('æ', isHeavy: true),
+    _PhonemeToken.consonant('d'),
+    _PhonemeToken.fixedVowel('ɪ'),
+  ]),
   _PrefixIpaRule('micro', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('kɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('macro', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('kɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('spiro', [
     _PhonemeToken.consonant('sp'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('rhizo', [
     _PhonemeToken.consonant('ɹ'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('z'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('rhodo', [
     _PhonemeToken.consonant('ɹ'),
     _PhonemeToken.fixedVowel('oʊ', isHeavy: true),
     _PhonemeToken.consonant('d'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('cyano', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.fixedVowel('ə'),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('hydro', [
     _PhonemeToken.consonant('h'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('dɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('phyto', [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('t'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('phyco', [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('haemo', [
     _PhonemeToken.consonant('h'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('m'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('ptero', [
     _PhonemeToken.consonant('t'),
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('cnido', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('d'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('cteno', [
     _PhonemeToken.consonant('t'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('cyclo', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('kl'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('glyco', [
     _PhonemeToken.consonant('ɡl'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('gymno', [
-    _PhonemeToken.consonant('ʤ'),
+    _PhonemeToken.consonant('dʒ'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('mn'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('diplo', [
     _PhonemeToken.consonant('d'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('pl'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('haplo', [
     _PhonemeToken.consonant('h'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('pl'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('flavo', [
     _PhonemeToken.consonant('fl'),
     _PhonemeToken.fixedVowel('eɪ', isHeavy: true),
     _PhonemeToken.consonant('v'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('nitro', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('tɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('neuro', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('ʊ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('leuco', [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('uː', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('leuko', [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('uː', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('lepto', [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('pt'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('litho', [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('θ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('oligo', [
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('ɪ'),
     _PhonemeToken.consonant('ɡ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('ortho', [
     _PhonemeToken.fixedVowel('ɔː', isHeavy: true),
     _PhonemeToken.consonant('ɹθ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('osteo', [
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('st'),
     _PhonemeToken.fixedVowel('i'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('paleo', [
     _PhonemeToken.consonant('p'),
     _PhonemeToken.fixedVowel('eɪ', isHeavy: true),
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('i'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('photo', [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('oʊ', isHeavy: true),
     _PhonemeToken.consonant('t'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('platy', [
     _PhonemeToken.consonant('pl'),
@@ -1691,48 +2354,48 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('pɹ'),
     _PhonemeToken.fixedVowel('oʊ', isHeavy: true),
     _PhonemeToken.consonant('t'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('sapro', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('pɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('sarco', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('ɹk'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('sulfo', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('ʌ', isHeavy: true),
     _PhonemeToken.consonant('lf'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('chemo', [
     _PhonemeToken.consonant('k'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('m'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('coelo', [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('l'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('phaeo', [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('phago', [
     _PhonemeToken.consonant('f'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('ɡ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('gamma', [
     _PhonemeToken.consonant('ɡ'),
@@ -1754,12 +2417,12 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
   _PrefixIpaRule('aero', [
     _PhonemeToken.fixedVowel('ɛə', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('auto', [
     _PhonemeToken.fixedVowel('ɔː', isHeavy: true),
     _PhonemeToken.consonant('t'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('beta', [
     _PhonemeToken.consonant('b'),
@@ -1771,61 +2434,61 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('s'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('t'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('dino', [
     _PhonemeToken.consonant('d'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('halo', [
     _PhonemeToken.consonant('h'),
     _PhonemeToken.fixedVowel('eɪ', isHeavy: true),
     _PhonemeToken.consonant('l'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('hemo', [
     _PhonemeToken.consonant('h'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('m'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('lipo', [
     _PhonemeToken.consonant('l'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('p'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('meso', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('ɛ', isHeavy: true),
     _PhonemeToken.consonant('z'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('mono', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('ɑː', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('myco', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('k'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('myxo', [
     _PhonemeToken.consonant('m'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('ks'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('nano', [
     _PhonemeToken.consonant('n'),
     _PhonemeToken.fixedVowel('æ', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('poly', [
     _PhonemeToken.consonant('p'),
@@ -1837,30 +2500,50 @@ const List<_PrefixIpaRule> _combiningPrefixRules = [
     _PhonemeToken.consonant('p'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('thio', [
     _PhonemeToken.consonant('θ'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('xeno', [
     _PhonemeToken.consonant('z'),
     _PhonemeToken.fixedVowel('iː', isHeavy: true),
     _PhonemeToken.consonant('n'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('xero', [
     _PhonemeToken.consonant('z'),
     _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
     _PhonemeToken.consonant('ɹ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
   ]),
   _PrefixIpaRule('zygo', [
     _PhonemeToken.consonant('z'),
     _PhonemeToken.fixedVowel('aɪ', isHeavy: true),
     _PhonemeToken.consonant('ɡ'),
-    _PhonemeToken.fixedVowel('oʊ'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('neo', [
+    _PhonemeToken.consonant('n'),
+    _PhonemeToken.fixedVowel('i'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('geo', [
+    _PhonemeToken.consonant('dʒ'),
+    _PhonemeToken.fixedVowel('i'),
+    _PhonemeToken.linkingO(),
+  ]),
+  _PrefixIpaRule('dys', [
+    _PhonemeToken.consonant('d'),
+    _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
+    _PhonemeToken.consonant('s'),
+  ]),
+  _PrefixIpaRule('syn', [
+    _PhonemeToken.consonant('s'),
+    _PhonemeToken.fixedVowel('ɪ', isHeavy: true),
+    _PhonemeToken.consonant('n'),
   ]),
 ];
 
@@ -1943,8 +2626,8 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
   _SuffixIpaRule(
     suffix: 'phyceae',
     minWordLength: 9,
-    ipa: 'fˈɪsiːiː',
-    syllableCount: 3,
+    ipa: 'fˈɪsiː',
+    syllableCount: 2,
   ),
   _SuffixIpaRule(
     suffix: 'phytina',
@@ -2011,8 +2694,8 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
   _SuffixIpaRule(
     suffix: 'oideae',
     minWordLength: 8,
-    ipa: 'ˈɔɪdiːiː',
-    syllableCount: 3,
+    ipa: 'ˈɔɪdiː',
+    syllableCount: 2,
   ),
   _SuffixIpaRule(
     suffix: 'mycota',
@@ -2048,7 +2731,14 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
   _SuffixIpaRule(
     suffix: 'gnatha',
     minWordLength: 8,
-    ipa: 'nˈeɪθə',
+    ipa: 'ɡnəθə',
+    syllableCount: 2,
+    stressLastStemVowel: true,
+  ),
+  _SuffixIpaRule(
+    suffix: 'rhoeae',
+    minWordLength: 8,
+    ipa: 'ɹˈiːi',
     syllableCount: 2,
   ),
   _SuffixIpaRule(
@@ -2064,15 +2754,51 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     syllableCount: 2,
   ),
   _SuffixIpaRule(
-    suffix: 'phylla',
+    suffix: 'carpum',
     minWordLength: 8,
-    ipa: 'fˈɪlə',
+    ipa: 'kˈɑːɹpəm',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'florus',
+    minWordLength: 8,
+    ipa: 'flˈɔːɹəs',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'florum',
+    minWordLength: 8,
+    ipa: 'flˈɔːɹəm',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'sporus',
+    minWordLength: 8,
+    ipa: 'spˈɔːɹəs',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'sporum',
+    minWordLength: 8,
+    ipa: 'spˈɔːɹəm',
     syllableCount: 2,
   ),
   _SuffixIpaRule(
     suffix: 'phyllum',
     minWordLength: 9,
     ipa: 'fˈɪləm',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'phyllus',
+    minWordLength: 9,
+    ipa: 'fˈɪləs',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'phylla',
+    minWordLength: 8,
+    ipa: 'fˈɪlə',
     syllableCount: 2,
   ),
   _SuffixIpaRule(
@@ -2106,10 +2832,16 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     syllableCount: 3,
   ),
   _SuffixIpaRule(
+    suffix: 'apoda',
+    minWordLength: 7,
+    ipa: 'ˈæpədə',
+    syllableCount: 3,
+  ),
+  _SuffixIpaRule(
     suffix: 'aceae',
     minWordLength: 7,
-    ipa: 'ˈeɪsiːiː',
-    syllableCount: 3,
+    ipa: 'ˈeɪsiː',
+    syllableCount: 2,
   ),
   _SuffixIpaRule(
     suffix: 'virus',
@@ -2142,6 +2874,30 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     syllableCount: 2,
   ),
   _SuffixIpaRule(
+    suffix: 'flora',
+    minWordLength: 7,
+    ipa: 'flˈɔːɹə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'carpa',
+    minWordLength: 7,
+    ipa: 'kˈɑːɹpə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'iacus',
+    minWordLength: 7,
+    ipa: 'ˈaɪəkəs',
+    syllableCount: 3,
+  ),
+  _SuffixIpaRule(
+    suffix: 'iacum',
+    minWordLength: 7,
+    ipa: 'ˈaɪəkəm',
+    syllableCount: 3,
+  ),
+  _SuffixIpaRule(
     suffix: 'phyta',
     minWordLength: 7,
     ipa: 'fˈaɪtə',
@@ -2164,6 +2920,12 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     suffix: 'spora',
     minWordLength: 7,
     ipa: 'spˈɔːɹə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'spira',
+    minWordLength: 7,
+    ipa: 'spˈaɪɹə',
     syllableCount: 2,
   ),
   _SuffixIpaRule(
@@ -2201,6 +2963,42 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     minWordLength: 6,
     ipa: 'sˈoʊmə',
     syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'nema',
+    minWordLength: 7,
+    ipa: 'nˈiːmə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'toda',
+    minWordLength: 7,
+    ipa: 'tˈoʊdə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'itis',
+    minWordLength: 8,
+    ipa: 'ˈaɪtɪs',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'etum',
+    minWordLength: 8,
+    ipa: 'ˈiːtəm',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'ense',
+    minWordLength: 7,
+    ipa: 'ˈɛnsi',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'iaca',
+    minWordLength: 7,
+    ipa: 'ˈaɪəkə',
+    syllableCount: 3,
   ),
   _SuffixIpaRule(
     suffix: 'idae',
@@ -2328,6 +3126,30 @@ const List<_SuffixIpaRule> _taxonomicSuffixRules = [
     syllableCount: 2,
   ),
   _SuffixIpaRule(
+    suffix: 'oma',
+    minWordLength: 7,
+    ipa: 'ˈoʊmə',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'ago',
+    minWordLength: 6,
+    ipa: 'ˈeɪɡoʊ',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'igo',
+    minWordLength: 6,
+    ipa: 'ˈaɪɡoʊ',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
+    suffix: 'ugo',
+    minWordLength: 6,
+    ipa: 'ˈuːɡoʊ',
+    syllableCount: 2,
+  ),
+  _SuffixIpaRule(
     suffix: 'zoa',
     minWordLength: 5,
     ipa: 'zˈoʊə',
@@ -2433,10 +3255,10 @@ const Map<String, String> _letterNameIpa = {
   'd': 'dˈiː',
   'e': 'ˈiː',
   'f': 'ˈɛf',
-  'g': 'ʤˈiː',
-  'h': 'ˈeɪʧ',
+  'g': 'dʒˈiː',
+  'h': 'ˈeɪtʃ',
   'i': 'ˈaɪ',
-  'j': 'ʤˈeɪ',
+  'j': 'dʒˈeɪ',
   'k': 'kˈeɪ',
   'l': 'ˈɛl',
   'm': 'ˈɛm',
@@ -2499,14 +3321,14 @@ const Map<String, String> _knownWordIpa = {
   'eukaryota': 'jˌuːkæɹiˈoʊtə',
   'eukaryotes': 'jˌuːkˈæɹiˌoʊts',
   'unclassified': 'ʌnklˈæsɪfˌaɪd',
-  'uncultured': 'ʌnkˈʌlʧɚd',
+  'uncultured': 'ʌnkˈʌltʃɚd',
   'environmental': 'ɛnvˌaɪɹənmˈɛntəl',
   'sample': 'sˈæmpəl',
   'samples': 'sˈæmpəlz',
   'other': 'ˈʌðɚ',
   'sequence': 'sˈiːkwəns',
   'sequences': 'sˈiːkwənsɪz',
-  'metagenome': 'mˈɛtəʤˌiːnoʊm',
+  'metagenome': 'mˈɛtədʒˌiːnoʊm',
   'group': 'ɡɹˈuːp',
   'complex': 'kˈɑːmplɛks',
   'clade': 'klˈeɪd',
@@ -2522,6 +3344,92 @@ const Map<String, String> _knownWordIpa = {
   'biovar': 'bˈaɪoʊvˌɑːɹ',
   'pathovar': 'pˈæθoʊvˌɑːɹ',
   'cultivar': 'kˈʌltɪvˌɑːɹ',
+  'nothosubspecies': 'nˌoʊθoʊsˈʌbspiːʃiːz',
+  'nothovariety': 'nˌoʊθoʊvəɹˈaɪəti',
+  'subgenus': 'sˈʌbdʒiːnəs',
+  'subfamily': 'sˈʌbfæmɪli',
+  'genus': 'dʒˈiːnəs',
+  'family': 'fˈæmɪli',
+  'order': 'ˈɔːɹdɚ',
+  'class': 'klˈæs',
+  'phylum': 'fˈaɪləm',
+  'kingdom': 'kˈɪŋdəm',
+  'domain': 'doʊmˈeɪn',
+  'tribe': 'tɹˈaɪb',
+  'nova': 'nˈoʊvə',
+  'novum': 'nˈoʊvəm',
+  'sensu': 'sˈɛnsuː',
+  'lato': 'lˈɑːtoʊ',
+  'stricto': 'stɹˈɪktoʊ',
+  'severe': 'sɪvˈɪɹ',
+  'acute': 'əkjˈuːt',
+  'respiratory': 'ɹˈɛspɪɹətˌɔːɹi',
+  'syndrome': 'sˈɪndɹoʊm',
+  'human': 'hjˈuːmən',
+  'immunodeficiency': 'ɪmjˌuːnoʊdɪfˈɪʃənsi',
+  'mosaic': 'moʊzˈeɪɪk',
+  'rabies': 'ɹˈeɪbiːz',
+  'ebola': 'ɪbˈoʊlə',
+  'ebolavirus': 'ɪbˈoʊləvˌaɪɹəs',
+  'influenza': 'ˌɪnfluːˈɛnzə',
+  'herpes': 'hˈɜːɹpiːz',
+  'herpesvirus': 'hˈɜːɹpiːzvˌaɪɹəs',
+  'alphaherpesvirus': 'ˌælfəhˈɜːɹpiːzvˌaɪɹəs',
+  'betaherpesvirus': 'bˌeɪtəhˈɜːɹpiːzvˌaɪɹəs',
+  'gammaherpesvirus': 'ɡˌæməhˈɜːɹpiːzvˌaɪɹəs',
+  'coronavirus': 'kəɹˈoʊnəvˌaɪɹəs',
+  'bacteriophage': 'bæktˈɪɹioʊfˌeɪdʒ',
+  'phage': 'fˈeɪdʒ',
+  'zaire': 'zɑːˈɪɹ',
+  'dengue': 'dˈɛŋɡi',
+  'zika': 'zˈiːkə',
+  'measles': 'mˈiːzəlz',
+  'mumps': 'mˈʌmps',
+  'rubella': 'ɹuːbˈɛlə',
+  'yellow': 'jˈɛloʊ',
+  'fever': 'fˈiːvɚ',
+  'bovine': 'bˈoʊvaɪn',
+  'porcine': 'pˈɔːɹsaɪn',
+  'avian': 'ˈeɪviən',
+  'murine': 'mjˈʊɹaɪn',
+  'feline': 'fˈiːlaɪn',
+  'canine': 'kˈeɪnaɪn',
+  'equine': 'ˈiːkwaɪn',
+  'simian': 'sˈɪmiən',
+  'swine': 'swˈaɪn',
+  'mouse': 'mˈaʊs',
+  'monkey': 'mˈʌŋki',
+  'leaf': 'lˈiːf',
+  'curl': 'kˈɜːɹl',
+  'wilt': 'wˈɪlt',
+  'stripe': 'stɹˈaɪp',
+  'streak': 'stɹˈiːk',
+  'mottle': 'mˈɑːtəl',
+  'spotted': 'spˈɑːtɪd',
+  'dwarf': 'dwˈɔːɹf',
+  'necrosis': 'nɛkɹˈoʊsɪs',
+  'blight': 'blˈaɪt',
+  'vein': 'vˈeɪn',
+  'type': 'tˈaɪp',
+  'subtype': 'sˈʌbtaɪp',
+  'genotype': 'dʒˈiːnoʊtˌaɪp',
+  'lineage': 'lˈɪniɪdʒ',
+  'variant': 'vˈɛɹiənt',
+  'associated': 'əsˈoʊsieɪtɪd',
+  'like': 'lˈaɪk',
+  'related': 'ɹɪlˈeɪtɪd',
+  'endogenous': 'ɛndˈɑːdʒɪnəs',
+  'filamentous': 'fˌɪləmˈɛntəs',
+  'marine': 'məɹˈiːn',
+  'soil': 'sˈɔɪl',
+  'clone': 'klˈoʊn',
+  'mutant': 'mjˈuːtənt',
+  'lambda': 'lˈæmdə',
+  'alpha': 'ˈælfə',
+  'gamma': 'ɡˈæmə',
+  'delta': 'dˈɛltə',
+  'epsilon': 'ˈɛpsɪlɑːn',
+  'omega': 'oʊmˈeɪɡə',
   'in': 'ˈɪn',
   'of': 'ˈʌv',
   'and': 'ˈænd',
@@ -2532,6 +3440,41 @@ const Map<String, String> _knownWordIpa = {
   'sapiens': 'sˈeɪpiɛnz',
   'escherichia': 'ˌɛʃɚˈɪkiə',
   'coli': 'kˈoʊlaɪ',
+  'shigella': 'ʃɪɡˈɛlə',
+  'shigae': 'ʃˈɪɡiː',
+  'citrus': 'sˈɪtɹəs',
+  'citri': 'sˈɪtɹaɪ',
+  'iguana': 'ɪɡwˈɑːnə',
+  'primates': 'pɹaɪmˈeɪtiːz',
+  'pylori': 'paɪlˈɔːɹaɪ',
+  'jejuni': 'dʒɪdʒˈuːnaɪ',
+  'anthracis': 'ænθɹˈeɪsɪs',
+  'jirovecii': 'jˌɪɹoʊvˈɛtsiːaɪ',
+  'reuteri': 'ɹˈɔɪtɪɹaɪ',
+  'roqueforti': 'ɹˌoʊkfˈɔːɹtaɪ',
+  'boletus': 'boʊlˈiːtəs',
+  'euglena': 'juːɡlˈiːnə',
+  'psilocybe': 'sˌaɪloʊsˈaɪbi',
+  'acacia': 'əkˈeɪʃə',
+  'hydrangea': 'haɪdɹˈeɪndʒə',
+  'bougainvillea': 'bˌuːɡənvˈɪliə',
+  'thuja': 'θˈuːjə',
+  'buddleja': 'bˈʌdliə',
+  'quinoa': 'kˈiːnwɑː',
+  'cacao': 'kəkˈaʊ',
+  'cinchona': 'sɪŋkˈoʊnə',
+  'dahlia': 'dˈɑːliə',
+  'ascaris': 'ˈæskəɹɪs',
+  'macaca': 'məkˈɑːkə',
+  'commune': 'kəmjˈuːni',
+  'casei': 'kˈeɪsiaɪ',
+  'danaus': 'dənˈeɪəs',
+  'periplaneta': 'pˌɛɹɪplənˈiːtə',
+  'osteichthyes': 'ˌɑːstiˈɪkθiiːz',
+  'papaya': 'pəpˈaɪə',
+  'walkeri': 'wˈɔːkɪɹaɪ',
+  'youngii': 'jˈʌŋiːaɪ',
+  'beijerinckii': 'bˌaɪjɪɹˈɪŋkiːaɪ',
   'panthera': 'pænθˈɪɹə',
   'leo': 'lˈiːoʊ',
   'tigris': 'tˈaɪɡɹɪs',
@@ -2556,7 +3499,7 @@ const Map<String, String> _knownWordIpa = {
   'canis': 'kˈeɪnɪs',
   'lupus': 'lˈuːpəs',
   'rattus': 'ɹˈætəs',
-  'norvegicus': 'nɔːɹvˈiːʤɪkəs',
+  'norvegicus': 'nɔːɹvˈiːdʒɪkəs',
   'bos': 'bˈɑːs',
   'taurus': 'tˈɔːɹəs',
   'gallus': 'ɡˈæləs',
@@ -2567,7 +3510,7 @@ const Map<String, String> _knownWordIpa = {
   'mycobacterium': 'mˌaɪkoʊbæktˈɪɹiəm',
   'tuberculosis': 'tjuːbˌɜːɹkjʊlˈoʊsɪs',
   'pseudomonas': 'sˌuːdəmˈoʊnəs',
-  'aeruginosa': 'ɛəɹˌuːʤɪnˈoʊsə',
+  'aeruginosa': 'ɛəɹˌuːdʒɪnˈoʊsə',
   'bacillus': 'bəsˈɪləs',
   'subtilis': 'sˈʌbtɪlɪs',
   'clostridium': 'klɑːstɹˈɪdiəm',
@@ -2575,7 +3518,7 @@ const Map<String, String> _knownWordIpa = {
   'plasmodium': 'plæzmˈoʊdiəm',
   'falciparum': 'fælsˈɪpəɹəm',
   'aedes': 'iːˈiːdiːz',
-  'aegypti': 'ɪʤˈɪptaɪ',
+  'aegypti': 'ɪdʒˈɪptaɪ',
   'anopheles': 'ənˈɑːfəliːz',
   'gambiae': 'ɡˈæmbiiː',
   'xenopus': 'zˈɛnəpəs',
@@ -2593,7 +3536,7 @@ const Map<String, String> _knownWordIpa = {
   'insecta': 'ɪnsˈɛktə',
   'arachnida': 'əɹˈæknɪdə',
   'plantae': 'plˈæntiː',
-  'fungi': 'fˈʌnʤaɪ',
+  'fungi': 'fˈʌndʒaɪ',
   'animalia': 'ˌænɪmˈeɪliə',
   'aloe': 'ˈæloʊ',
   'vera': 'vˈɪɹə',

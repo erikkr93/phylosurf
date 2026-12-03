@@ -1,3 +1,5 @@
+import 'taxon_ipa_phonemizer.dart';
+
 /// Preprocesses NCBI taxonomy scientific names for clearer Anglicized English
 /// text-to-speech pronunciation.
 String formatScientificNameForAnglicizedTts(String scientificName) {
@@ -64,7 +66,11 @@ String _transformLatinateWord(String word) {
     }
   }
 
-  stem = stem.replaceAll(_chDigraphPattern, 'k');
+  stem = stem.replaceAllMapped(
+    _chDigraphPattern,
+    (match) => isEnglishAffricateChAt(normalized, match.start) ? 'ch' : 'k',
+  );
+  stem = stem.replaceAll(_eaeTrigraphPattern, 'e-ee');
   stem = stem.replaceAll(_aeDigraphPattern, 'ee');
   stem = stem.replaceAll(_oeDigraphPattern, 'ee');
 
@@ -104,6 +110,7 @@ final RegExp _wrappedAlphabeticTokenPattern =
     RegExp(r'^([({]*)([A-Za-z]+)([),;:}]*)$');
 
 final RegExp _chDigraphPattern = RegExp(r'(?<!s)ch');
+final RegExp _eaeTrigraphPattern = RegExp(r'eae$');
 final RegExp _aeDigraphPattern = RegExp(r'ae(?!r)');
 final RegExp _oeDigraphPattern = RegExp(r'oe(?=[bcdfghjklmnpqrstvwxz])');
 
@@ -113,8 +120,32 @@ final List<_RegexRule> _abbreviationRules = [
     'forma specialis',
   ),
   _RegexRule(
+    RegExp(r'(?<![\w.])sp\.\s*nov\.(?!\w)', caseSensitive: false),
+    'species nova',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])gen\.\s*nov\.(?!\w)', caseSensitive: false),
+    'genus novum',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])nothosubsp\.(?!\w)', caseSensitive: false),
+    'nothosubspecies',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])nothovar\.(?!\w)', caseSensitive: false),
+    'nothovariety',
+  ),
+  _RegexRule(
     RegExp(r'(?<![\w.])(?:subsp|ssp)\.(?!\w)', caseSensitive: false),
     'subspecies',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])subgen\.(?!\w)', caseSensitive: false),
+    'subgenus',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])subfam\.(?!\w)', caseSensitive: false),
+    'subfamily',
   ),
   _RegexRule(
     RegExp(r'(?<![\w.])var\.(?!\w)', caseSensitive: false),
@@ -144,9 +175,26 @@ final List<_RegexRule> _abbreviationRules = [
     RegExp(r'(?<![\w.])str\.(?!\w)', caseSensitive: false),
     'strain',
   ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])pv\.(?!\w)', caseSensitive: false),
+    'pathovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])bv\.(?!\w)', caseSensitive: false),
+    'biovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])sv\.(?!\w)', caseSensitive: false),
+    'serovar',
+  ),
+  _RegexRule(
+    RegExp(r'(?<![\w.])cv\.(?!\w)', caseSensitive: false),
+    'cultivar',
+  ),
 ];
 
 final List<_RegexRule> _leadingSilentClusterRules = [
+  _RegexRule(RegExp(r'^bd(?=[aeiouy])'), 'd'),
   _RegexRule(RegExp(r'^pt(?=[aeiouy])'), 't'),
   _RegexRule(RegExp(r'^ps(?=[aeiouy])'), 's'),
   _RegexRule(RegExp(r'^cn(?=[aeiouy])'), 'n'),
@@ -158,6 +206,7 @@ final List<_RegexRule> _leadingSilentClusterRules = [
 
 /// Ordered longest suffix first so at most one suffix rule applies per word.
 const List<_SuffixRule> _suffixRules = [
+  _SuffixRule(suffix: 'phyceae', minWordLength: 9, replacement: 'fy-see'),
   _SuffixRule(suffix: 'oideae', minWordLength: 7, replacement: 'oy-dee-ee'),
   _SuffixRule(suffix: 'aceae', minWordLength: 6, replacement: 'ay-see-ee'),
   _SuffixRule(suffix: 'cetes', minWordLength: 7, replacement: 'see-teez'),
@@ -174,13 +223,24 @@ const Set<String> _skipWords = {
   'organisms',
   'species',
   'subspecies',
+  'nothosubspecies',
   'variety',
+  'nothovariety',
+  'subgenus',
+  'subfamily',
+  'genus',
+  'nova',
+  'novum',
   'forma',
   'specialis',
   'strain',
   'series',
   'affinis',
   'confer',
+  'pathovar',
+  'biovar',
+  'serovar',
+  'cultivar',
   'virus',
   'viruses',
   'unclassified',

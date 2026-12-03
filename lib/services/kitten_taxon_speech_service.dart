@@ -97,7 +97,7 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
     WavAudioPlayer? audioPlayer,
     TaxonSpeechService? fallbackService,
     List<int> Function(String)? phonemizer,
-    this._speakerId = 0,
+    this._speakerId = kDefaultKittenSpeakerId,
     this._speed = 0.92,
     this._maxCacheEntries = 32,
   }) : _modelManager = modelManager ?? KittenModelManager(),
@@ -303,8 +303,9 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
       _preparationProgress = null;
       _safeNotifyListeners();
 
+      final synthesisCodepoints = withKittenTerminalPunctuation(codepoints);
       final audio = await _synthesizer.synthesize(
-        phonemeCodepoints: codepoints,
+        phonemeCodepoints: synthesisCodepoints,
         sid: _speakerId,
         speed: _speed,
       );
@@ -316,9 +317,17 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
         throw StateError('Empty audio generated');
       }
 
-      final wavBytes = encodeFloat32SamplesToWav(
+      final cleanedSamples = cleanTtsAudioBoundaries(
         audio.samples,
         audio.sampleRate,
+      );
+      final wavBytes = encodeFloat32SamplesToWav(
+        cleanedSamples,
+        audio.sampleRate,
+        leadingSilenceMs: kDefaultTtsLeadingSilenceMs,
+        trailingSilenceMs: kDefaultTtsTrailingSilenceMs,
+        fadeInMs: kDefaultTtsFadeInMs,
+        fadeOutMs: kDefaultTtsFadeOutMs,
       );
       _putCachedWav(trimmed, wavBytes);
 

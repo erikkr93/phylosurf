@@ -2,8 +2,36 @@
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <cwctype>
+#include <string>
+
 #include "flutter_window.h"
 #include "utils.h"
+
+namespace {
+
+std::wstring ResolveWindowTitle() {
+  wchar_t exe_path[MAX_PATH] = {};
+  const DWORD path_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (path_len > 0 && path_len < MAX_PATH) {
+    std::wstring exe_name(exe_path, path_len);
+    const size_t slash = exe_name.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+      exe_name = exe_name.substr(slash + 1);
+    }
+    std::transform(
+        exe_name.begin(), exe_name.end(), exe_name.begin(), [](wchar_t c) {
+          return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+        });
+    if (exe_name == L"phylosurf_tts_lab.exe") {
+      return L"PhyloSurf TTS Validation Lab";
+    }
+  }
+  return L"PhyloSurf";
+}
+
+}  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
@@ -27,7 +55,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
-  if (!window.Create(L"PhyloSurf", origin, size)) {
+  if (!window.Create(ResolveWindowTitle(), origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

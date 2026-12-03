@@ -116,5 +116,88 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('prepends and appends silence padding and applies smooth cosine fade',
+        () {
+      const sampleRate = 24000;
+      const speechSamples = 2400; // 100 ms
+      final samples = Float32List(speechSamples)..fillRange(0, speechSamples, 0.8);
+
+      final wav = encodeFloat32SamplesToWav(
+        samples,
+        sampleRate,
+        leadingSilenceMs: 80,
+        trailingSilenceMs: 100,
+        fadeInMs: 15.0,
+        fadeOutMs: 20.0,
+      );
+      final view = ByteData.sublistView(wav);
+      const leadingSamples = 1920; // 80 ms at 24 kHz
+      const trailingSamples = 2400; // 100 ms at 24 kHz
+
+      expect(
+        wav.length,
+        44 + (leadingSamples + speechSamples + trailingSamples) * 2,
+      );
+
+      int pcmAt(int index) => view.getInt16(44 + index * 2, Endian.little);
+
+      // Leading and trailing padding regions are pure digital silence.
+      for (var i = 0; i < leadingSamples; i++) {
+        expect(pcmAt(i), 0);
+      }
+      for (
+        var i = leadingSamples + speechSamples;
+        i < leadingSamples + speechSamples + trailingSamples;
+        i++
+      ) {
+        expect(pcmAt(i), 0);
+      }
+
+      // Speech interior reaches full target amplitude (~0.8 * 32767).
+      expect(
+        pcmAt(leadingSamples + speechSamples ~/ 2),
+        closeTo((0.8 * 32767).round(), 2),
+      );
+    });
+  });
+
+  group('cleanTtsAudioBoundaries', () {
+    test('drops isolated leading and trailing edge pops while keeping speech',
+        () {
+      const sampleRate = 24000;
+      const frame = 240; // 10 ms
+      // Layout: 20ms pop | 80ms silence | 200ms speech | 80ms silence | 20ms pop
+      final totalFrames = 2 + 8 + 20 + 8 + 2;
+      final samples = Float32List(totalFrames * frame);
+
+      // Leading 20 ms pop
+      samples.fillRange(0, 2 * frame, 0.2);
+      // Main 200 ms speech (frames 10..29)
+      samples.fillRange(10 * frame, 30 * frame, 0.5);
+      // Trailing 20 ms pop (frames 38..39)
+      samples.fillRange(38 * frame, 40 * frame, 0.2);
+
+      final cleaned = cleanTtsAudioBoundaries(samples, sampleRate);
+
+      // Cleaned slice should be ~200 ms speech + 20 ms lead + 35 ms trail = 255 ms
+      // (6120 samples), well below the original 400 ms (9600 samples).
+      expect(cleaned.length, lessThan(samples.length));
+      expect(cleaned.length, closeTo((0.255 * sampleRate).round(), frame));
+
+      // First and last samples of cleaned slice come from the quiet margin,
+      // not the discarded edge pops.
+      expect(cleaned.first, 0.0);
+      expect(cleaned.last, 0.0);
+
+      // Main speech core is preserved intact.
+      expect(cleaned[cleaned.length ~/ 2], closeTo(0.5, 1e-6));
+    });
+
+    test('handles empty or silent buffers safely', () {
+      expect(cleanTtsAudioBoundaries(Float32List(0), 24000), isEmpty);
+      final silent = Float32List(2400);
+      expect(cleanTtsAudioBoundaries(silent, 24000).length, silent.length);
+    });
   });
 }

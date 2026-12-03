@@ -106,3 +106,57 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# === Standalone TTS Validation Lab Bundle ===
+# When Flutter targets lib/tts_lab_main.dart, also install a self-contained
+# bundle with its own executable name (phylosurf_tts_lab.exe) and data/ folder
+# under build/tts_lab/windows/<Config>/ so it remains separate from phylosurf.exe.
+set(_IS_TTS_LAB_TARGET FALSE)
+set(_GENERATED_CONFIG_FILE "${FLUTTER_MANAGED_DIR}/ephemeral/generated_config.cmake")
+if(EXISTS "${_GENERATED_CONFIG_FILE}")
+  file(READ "${_GENERATED_CONFIG_FILE}" _GENERATED_CONFIG_CONTENTS)
+  string(FIND "${_GENERATED_CONFIG_CONTENTS}" "tts_lab_main.dart" _TTS_LAB_POS)
+  if(NOT _TTS_LAB_POS EQUAL -1)
+    set(_IS_TTS_LAB_TARGET TRUE)
+  endif()
+endif()
+
+if(_IS_TTS_LAB_TARGET)
+  set(TTS_LAB_BUNDLE_DIR "${PROJECT_BUILD_DIR}tts_lab/windows/$<CONFIG>")
+  set(TTS_LAB_DATA_DIR "${TTS_LAB_BUNDLE_DIR}/data")
+
+  install(FILES "$<TARGET_FILE:${BINARY_NAME}>"
+    DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+    RENAME "phylosurf_tts_lab.exe"
+    COMPONENT Runtime)
+
+  install(FILES "${FLUTTER_ICU_DATA_FILE}"
+    DESTINATION "${TTS_LAB_DATA_DIR}"
+    COMPONENT Runtime)
+
+  install(FILES "${FLUTTER_LIBRARY}"
+    DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+    COMPONENT Runtime)
+
+  if(PLUGIN_BUNDLED_LIBRARIES)
+    install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
+      DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+      COMPONENT Runtime)
+  endif()
+
+  install(DIRECTORY "${NATIVE_ASSETS_DIR}"
+    DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+    COMPONENT Runtime)
+
+  install(CODE "
+    file(REMOVE_RECURSE \"${PROJECT_BUILD_DIR}tts_lab/windows/\${CMAKE_INSTALL_CONFIG_NAME}/data/${FLUTTER_ASSET_DIR_NAME}\")
+    " COMPONENT Runtime)
+  install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
+    DESTINATION "${TTS_LAB_DATA_DIR}"
+    COMPONENT Runtime)
+
+  install(FILES "${AOT_LIBRARY}"
+    DESTINATION "${TTS_LAB_DATA_DIR}"
+    CONFIGURATIONS Profile;Release
+    COMPONENT Runtime)
+endif()

@@ -6,9 +6,15 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Offline-First Full NCBI Taxonomy Database**: Downloads and indexes `new_taxdump.tar.gz` locally into SQLite with one-click update checks (`ETag` / `Last-Modified`) and atomic database swaps.
 - **Fast, Non-Blocking Fuzzy Search**: Searches scientific names, common names, synonyms, and NCBI TaxIDs in a background isolate with fuzzy ranking.
 - **Interactive Tree & Lineage Navigation**: Expandable phylogenetic tree, detailed taxon inspector, clickable lineage breadcrumbs, and browser-style Back/Forward history.
-- **Neural Scientific-Name Pronunciation (TTS)**: One-click Anglicized text-to-speech on every taxon page powered by offline **KittenTTS Nano** (`sherpa_onnx`, 24 kHz neural voice downloaded once on first use, ~25 MB) with a custom Latin/Greek IPA phonemizer and automatic OS-native `flutter_tts` fallback.
+- **Neural Scientific-Name Pronunciation (TTS)**: One-click Anglicized text-to-speech on every taxon page powered by offline **KittenTTS Nano v0.8 fp32** (`sherpa_onnx`, 24 kHz 15M-param neural voice downloaded once on first use, ~61 MB) with a custom 2-pass Latin/Greek IPA phonemizer and automatic OS-native `flutter_tts` fallback.
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
+
+## What's New in v1.2.0
+- **KittenTTS Nano v0.8 fp32 & Voice 3 (Female) Default**: Switched the default offline neural voice model to **KittenTTS Nano v0.8 fp32** (`kitten-nano-en-v0_8-fp32`) using **Voice 3 (Female)** for cleaner, artifact-free pronunciation, with automatic cleanup of older cached default models.
+- **Audio Boundary Artifact Cleanup**: Added terminal stop punctuation, leading/trailing pop trimming, raised-cosine fades, and silence padding to eliminate start/end clicks across KittenTTS models.
+- **Major Scientific-Name Pronunciation Audit & Fixes**: Replaced untrained IPA affricate ligatures (`ʧ`/`ʤ`) with trained `tʃ`/`dʒ` sequences, added English/geographic `ch` eponym and toponym rules (e.g., *Pachycladon cheesemania*), fixed `-aceae`/`-oideae`/`-phyceae` hiatus doubling (e.g., *Enterobacteriaceae*), and refined Greek linking-`o`, intervocalic `rr`/`rh`, German `sch`/`tsch`/umlauts, virus descriptors, and abbreviations across ~650 audited NCBI taxa.
+- **Standalone Windows TTS Validation Lab**: Added a separate desktop validation tool (`scripts\build_tts_lab_windows.ps1`) for comparing KittenTTS models, inspecting IPA output, and A/B testing audio cleanup without overwriting `phylosurf.exe`.
 
 ## What's New in v1.1.1
 - **Improved Scientific-Name Pronunciation Engine**: Upgraded the offline IPA phonemizer to a 2-pass stress-aware G2P pipeline with rhythmic secondary stress (`ˌ`), Anglicized long/short/reduced vowel rules, ~70 Greek/Latin combining prefixes, expanded taxonomic suffixes (`-ota`, `-virus`/`-viridae`, `-iformes`, `-optera`, `-ophilus`, `-bacterium`, common Latin epithets, non-silent final `-e`), and fixes for initial `y`, `gu`/`ngu`, Greek `sch`, and 3-character Greek onset clusters.
@@ -44,6 +50,11 @@ flutter run
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Rebuild
   ```
+- **Windows TTS Validation Lab (separate binary)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\build_tts_lab_windows.ps1
+  ```
+  Outputs `build\tts_lab\windows\Debug\phylosurf_tts_lab.exe` (or pass `-Mode Release` for `build\tts_lab\windows\Release\phylosurf_tts_lab.exe`) without overwriting `phylosurf.exe`.
 - **Android APK**:
   ```bash
   flutter build apk --release

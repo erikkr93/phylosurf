@@ -13,23 +13,25 @@ Uint8List _buildTestArchive({
   required List<int> voicesBytes,
   required String tokensContent,
   List<int>? espeakBytes,
+  String archiveRootDir = KittenModelManager.modelId,
+  String archiveModelFileName = KittenModelManager.modelFileName,
 }) {
   final archive = Archive()
     ..add(
       ArchiveFile.bytes(
-        '${KittenModelManager.modelId}/${KittenModelManager.modelFileName}',
+        '$archiveRootDir/$archiveModelFileName',
         modelBytes,
       ),
     )
     ..add(
       ArchiveFile.bytes(
-        '${KittenModelManager.modelId}/${KittenModelManager.voicesFileName}',
+        '$archiveRootDir/${KittenModelManager.voicesFileName}',
         voicesBytes,
       ),
     )
     ..add(
       ArchiveFile.string(
-        '${KittenModelManager.modelId}/${KittenModelManager.tokensFileName}',
+        '$archiveRootDir/${KittenModelManager.tokensFileName}',
         tokensContent,
       ),
     );
@@ -37,7 +39,7 @@ Uint8List _buildTestArchive({
   if (espeakBytes != null) {
     archive.add(
       ArchiveFile.bytes(
-        '${KittenModelManager.modelId}/espeak-ng-data/en_dict',
+        '$archiveRootDir/espeak-ng-data/en_dict',
         espeakBytes,
       ),
     );
@@ -91,7 +93,9 @@ class _FakeArchiveClient extends http.BaseClient {
 
 void main() {
   late Directory tempDir;
-  final testUri = Uri.parse('https://example.test/kitten-nano.tar.bz2');
+  final testUri = Uri.parse(
+    'https://example.test/kitten-nano-en-v0_8-fp32.tar.bz2',
+  );
   final modelBytes = List<int>.generate(256, (i) => i % 251);
   final voicesBytes = List<int>.generate(128, (i) => (i * 7) % 256);
   const tokensContent = 'a 1\nb 2\nc 3\n';
@@ -341,6 +345,149 @@ void main() {
         ).existsSync(),
         isFalse,
       );
+    },
+  );
+
+  test(
+    'cleans up obsolete Nano v0.2 and Micro v0.8 directories when installing default Nano v0.8 fp32',
+    () async {
+      final modelsRoot = Directory(p.join(tempDir.path, 'tts_models'));
+      final obsoleteNanoDir = Directory(
+        p.join(modelsRoot.path, 'kitten-nano-en-v0_2-fp16'),
+      );
+      final obsoleteMicroDir = Directory(
+        p.join(modelsRoot.path, 'kitten-micro-en-v0_8'),
+      );
+      await obsoleteNanoDir.create(recursive: true);
+      await File(
+        p.join(obsoleteNanoDir.path, 'model.fp16.onnx'),
+      ).writeAsBytes([1]);
+      await obsoleteMicroDir.create(recursive: true);
+      await File(
+        p.join(obsoleteMicroDir.path, 'model.onnx'),
+      ).writeAsBytes([2]);
+
+      final client = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: validArchiveBytes,
+      );
+      final manager = KittenModelManager(
+        client: client,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+      );
+      addTearDown(manager.dispose);
+
+      expect(manager.spec, KittenModelCatalog.nanoV08Fp32);
+      expect(KittenModelManager.modelId, 'kitten-nano-en-v0_8-fp32');
+
+      final paths = await manager.ensureModelReady();
+      expect(File(paths.modelPath).existsSync(), isTrue);
+      expect(obsoleteNanoDir.existsSync(), isFalse);
+      expect(obsoleteMicroDir.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'custom KittenModelSpec extracts model.int8.onnx to spec.modelFileName, preserves sibling models when cleanupObsoleteModels is false, and deleteCachedModel removes only that model',
+    () async {
+      const spec = KittenModelCatalog.nanoV08Int8;
+      final modelsRoot = Directory(p.join(tempDir.path, 'tts_models'));
+      final obsoleteSiblingDir = Directory(
+        p.join(modelsRoot.path, KittenModelCatalog.nanoV02Fp16.id),
+      );
+      final microSiblingDir = Directory(
+        p.join(modelsRoot.path, KittenModelCatalog.microV08.id),
+      );
+      await obsoleteSiblingDir.create(recursive: true);
+      await File(
+        p.join(
+          obsoleteSiblingDir.path,
+          KittenModelCatalog.nanoV02Fp16.modelFileName,
+        ),
+      ).writeAsBytes([1, 2, 3]);
+      await microSiblingDir.create(recursive: true);
+      await File(
+        p.join(microSiblingDir.path, KittenModelCatalog.microV08.modelFileName),
+      ).writeAsBytes([4, 5, 6]);
+
+      final customArchiveBytes = _buildTestArchive(
+        modelBytes: modelBytes,
+        voicesBytes: voicesBytes,
+        tokensContent: tokensContent,
+        espeakBytes: espeakBytes,
+        archiveRootDir: spec.id,
+        archiveModelFileName: 'model.int8.onnx',
+      );
+
+      final client = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: customArchiveBytes,
+      );
+      final manager = KittenModelManager(
+        spec: spec,
+        client: client,
+        baseDirProvider: () async => tempDir,
+        cleanupObsoleteModels: false,
+      );
+      addTearDown(manager.dispose);
+
+      expect(manager.spec, spec);
+
+      final paths = await manager.ensureModelReady();
+      expect(client.requestedUris, [spec.downloadUri]);
+      expect(paths.directory, p.join(modelsRoot.path, spec.id));
+      expect(paths.modelPath, p.join(paths.directory, spec.modelFileName));
+      expect(File(paths.modelPath).readAsBytesSync(), modelBytes);
+      expect(File(paths.voicesPath).readAsBytesSync(), voicesBytes);
+      expect(File(paths.tokensPath).readAsStringSync(), tokensContent);
+      expect(
+        File(p.join(paths.directory, 'model.int8.onnx')).existsSync(),
+        isFalse,
+      );
+
+      // Sibling models (including obsolete Nano v0.2) must remain untouched.
+      expect(obsoleteSiblingDir.existsSync(), isTrue);
+      expect(microSiblingDir.existsSync(), isTrue);
+
+      // deleteCachedModel removes only this spec's cached directory.
+      await manager.deleteCachedModel();
+      expect(Directory(paths.directory).existsSync(), isFalse);
+      expect(await manager.getReadyModelPaths(), isNull);
+      expect(obsoleteSiblingDir.existsSync(), isTrue);
+      expect(microSiblingDir.existsSync(), isTrue);
+
+      // Calling deleteCachedModel when already absent is a no-op.
+      await manager.deleteCachedModel();
+    },
+  );
+
+  test(
+    'never deletes own spec directory during obsolete cleanup when installing Nano v0.2',
+    () async {
+      const spec = KittenModelCatalog.nanoV02Fp16;
+      final nanoArchiveBytes = _buildTestArchive(
+        modelBytes: modelBytes,
+        voicesBytes: voicesBytes,
+        tokensContent: tokensContent,
+        archiveRootDir: spec.id,
+        archiveModelFileName: spec.modelFileName,
+      );
+      final client = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: nanoArchiveBytes,
+      );
+      final manager = KittenModelManager(
+        spec: spec,
+        client: client,
+        baseDirProvider: () async => tempDir,
+      );
+      addTearDown(manager.dispose);
+
+      final paths = await manager.ensureModelReady();
+      expect(Directory(paths.directory).existsSync(), isTrue);
+      expect(File(paths.modelPath).readAsBytesSync(), modelBytes);
+      expect(await manager.getReadyModelPaths(), isNotNull);
     },
   );
 }

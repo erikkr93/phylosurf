@@ -168,6 +168,47 @@ void main() {
         formatScientificNameForAnglicizedTts('Archaeoglobaceae'),
         'Arkeeoglobay-see-ee',
       );
+      expect(
+        formatScientificNameForAnglicizedTts('Pachycladon cheesemanii'),
+        'Pakycladon cheesemanee-eye',
+      );
+      expect(formatScientificNameForAnglicizedTts('chinensis'), 'chinensis');
+      expect(formatScientificNameForAnglicizedTts('chilensis'), 'chilensis');
+      expect(formatScientificNameForAnglicizedTts('fletcheri'), 'fletcheri');
+      expect(formatScientificNameForAnglicizedTts('Chilopoda'), 'Kilopoda');
+      expect(
+        formatScientificNameForAnglicizedTts('Chinchilla lanigera'),
+        'Chinchilla lanigera',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Phaeophyceae'),
+        'Pheeofy-see',
+      );
+      expect(formatScientificNameForAnglicizedTts('Triticeae'), 'Tritice-ee');
+      expect(
+        formatScientificNameForAnglicizedTts('Neisseria gonorrhoeae'),
+        'Neisseria gonorrhoe-ee',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Bdellovibrio'),
+        'Dellovibrio',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Xanthomonas oryzae pv. oryzae'),
+        'Xanthomonas oryzee pathovar oryzee',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Brucella melitensis bv. 1'),
+        'Brucella melitensis biovar 1',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Brassica oleracea cv. Capitata'),
+        'Brassica oleracea cultivar Capitata',
+      );
+      expect(
+        formatScientificNameForAnglicizedTts('Bacillus sp. nov.'),
+        'Bacillus species nova',
+      );
     });
 
     test('preserves well-known names, strain identifiers, and NCBI descriptors',

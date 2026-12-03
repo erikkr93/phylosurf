@@ -6,6 +6,8 @@ import 'package:ncbi_taxonomy_explorer/services/kitten_model_manager.dart';
 import 'package:ncbi_taxonomy_explorer/services/kitten_taxon_speech_service.dart';
 import 'package:ncbi_taxonomy_explorer/services/kitten_tts_worker.dart';
 import 'package:ncbi_taxonomy_explorer/services/taxon_speech_service.dart';
+import 'package:ncbi_taxonomy_explorer/utils/taxon_ipa_phonemizer.dart';
+import 'package:ncbi_taxonomy_explorer/utils/wav_encoder.dart';
 
 final _samplePaths = KittenModelPaths(
   directory: '/tmp/kitten',
@@ -103,7 +105,7 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
   @override
   Future<SynthesizedAudio> synthesize({
     required List<int> phonemeCodepoints,
-    int sid = 0,
+    int sid = kDefaultKittenSpeakerId,
     double speed = 0.92,
   }) async {
     requests.add(
@@ -293,13 +295,21 @@ void main() {
         expect(modelManager.ensureCalls, 1);
         expect(synthesizer.startCalls, 1);
         expect(synthesizer.requests, hasLength(1));
-        expect(synthesizer.requests.single.codepoints, 'Homo sapiens'.codeUnits);
+        expect(
+          synthesizer.requests.single.codepoints,
+          withKittenTerminalPunctuation('Homo sapiens'.codeUnits),
+        );
         expect(synthesizer.requests.single.sid, 2);
         expect(synthesizer.requests.single.speed, 0.9);
 
         expect(player.playedWavBytes, hasLength(1));
         final wav = player.playedWavBytes.single;
-        expect(wav.length, greaterThan(44));
+        final expectedPaddingBytes =
+            ((kDefaultTtsLeadingSilenceMs + kDefaultTtsTrailingSilenceMs) *
+                24000 ~/
+                1000) *
+            2;
+        expect(wav.length, greaterThan(44 + expectedPaddingBytes));
         expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
         expect(String.fromCharCodes(wav.sublist(8, 12)), 'WAVE');
 
@@ -339,6 +349,8 @@ void main() {
 
         expect(await service.speakScientificName('Escherichia coli'), isTrue);
         expect(synthesizer.requests, hasLength(1));
+        expect(synthesizer.requests.single.sid, 3);
+        expect(synthesizer.requests.single.sid, kDefaultKittenSpeakerId);
         expect(player.playedWavBytes, hasLength(1));
 
         player.onComplete!();

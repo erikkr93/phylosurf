@@ -3,6 +3,16 @@ import 'package:ncbi_taxonomy_explorer/utils/taxon_ipa_phonemizer.dart';
 
 void _expectValidKittenIpa(String ipa) {
   expect(ipa.runes.length, lessThanOrEqualTo(380));
+  expect(
+    ipa,
+    isNot(contains('ʧ')),
+    reason: 'Untrained ligature ʧ (U+02A7) must be normalized to tʃ in "$ipa"',
+  );
+  expect(
+    ipa,
+    isNot(contains('ʤ')),
+    reason: 'Untrained ligature ʤ (U+02A4) must be normalized to dʒ in "$ipa"',
+  );
   for (final rune in ipa.runes) {
     expect(
       kKittenValidTokenCodepoints.contains(rune),
@@ -122,11 +132,11 @@ void main() {
       );
       expect(
         phonemizeScientificNameToKittenIpa('H1N1'),
-        'ˈeɪʧ wˈʌn ˈɛn wˈʌn',
+        'ˈeɪtʃ wˈʌn ˈɛn wˈʌn',
       );
       expect(
         phonemizeScientificNameToKittenIpa('O157:H7'),
-        'ˈoʊ wˈʌn fˈaɪv sˈɛvən ˈeɪʧ sˈɛvən',
+        'ˈoʊ wˈʌn fˈaɪv sˈɛvən ˈeɪtʃ sˈɛvən',
       );
       expect(
         phonemizeScientificNameToKittenIpa('0123456789'),
@@ -137,7 +147,7 @@ void main() {
     test('phonemizes unknown and synthetic Latinate and Greek taxa with '
         'Anglicized rules and stress', () {
       final rosaceae = phonemizeScientificNameToKittenIpa('Rosaceae');
-      expect(rosaceae, endsWith('ˈeɪsiːiː'));
+      expect(rosaceae, endsWith('ˈeɪsiː'));
       expect(rosaceae, startsWith('ɹ'));
       _expectValidKittenIpa(rosaceae);
 
@@ -184,7 +194,7 @@ void main() {
         'Staphylococcaceae',
       );
       expect(staphylococcaceae, contains('f'));
-      expect(staphylococcaceae, endsWith('kˈeɪsiːiː'));
+      expect(staphylococcaceae, endsWith('kˈeɪsiː'));
       _expectValidKittenIpa(staphylococcaceae);
 
       final aeromonas = phonemizeScientificNameToKittenIpa(
@@ -208,7 +218,7 @@ void main() {
       expect(phonemizeScientificNameToKittenIpa('Acer'), 'ˈeɪsɚ');
       expect(phonemizeScientificNameToKittenIpa('Piper'), 'pˈaɪpɚ');
       expect(phonemizeScientificNameToKittenIpa('Minor'), 'mˈaɪnɚ');
-      expect(phonemizeScientificNameToKittenIpa('Major'), 'mˈeɪʤɚ');
+      expect(phonemizeScientificNameToKittenIpa('Major'), 'mˈeɪdʒɚ');
       expect(phonemizeScientificNameToKittenIpa('Cancer'), 'kˈænsɚ');
 
       // Unstressed open `a` reduces to schwa, and long words get secondary stress.
@@ -219,13 +229,29 @@ void main() {
       final enterobacteriaceae = phonemizeScientificNameToKittenIpa(
         'Enterobacteriaceae',
       );
-      expect(enterobacteriaceae, contains('ˌ'));
-      expect(enterobacteriaceae, endsWith('ˈeɪsiːiː'));
+      expect(enterobacteriaceae, 'ˌɛntəɹoʊbæktɪɹiˈeɪsiː');
+      expect(enterobacteriaceae, isNot(contains('iːiː')));
       _expectValidKittenIpa(enterobacteriaceae);
+
+      // -oideae and -phyceae also avoid doubled long iːiː.
+      expect(phonemizeScientificNameToKittenIpa('Rosoideae'), endsWith('ˈɔɪdiː'));
+      expect(
+        phonemizeScientificNameToKittenIpa('Phaeophyceae'),
+        endsWith('fˈɪsiː'),
+      );
+
+      // withKittenTerminalPunctuation appends '.' once and respects 380-rune cap.
+      final homoCodepoints = phonemizeScientificNameToKittenCodepoints(
+        'Homo sapiens',
+      );
+      final withDot = withKittenTerminalPunctuation(homoCodepoints);
+      expect(withDot.last, 0x002E);
+      expect(withKittenTerminalPunctuation(withDot), withDot);
+      expect(withKittenTerminalPunctuation(const <int>[]), isEmpty);
 
       // Antepenult before consonant + hiatus (-ia/-ium): o/a lengthen, i stays short.
       expect(phonemizeScientificNameToKittenIpa('Magnolia'), 'mæɡnˈoʊliə');
-      expect(phonemizeScientificNameToKittenIpa('Geranium'), 'ʤɪɹˈeɪniəm');
+      expect(phonemizeScientificNameToKittenIpa('Geranium'), 'dʒɪɹˈeɪniəm');
       expect(phonemizeScientificNameToKittenIpa('Delphinium'), 'dɛlfˈɪniəm');
 
       // Stressed e before single r + i -> /ɪɹi/.
@@ -359,6 +385,228 @@ void main() {
       expect(achromobacter, endsWith('bˈæktɚ'));
       _expectValidKittenIpa(achromobacter);
     });
+
+    test(
+      'uses /tʃ/ for English and geographic ch eponyms/toponyms while keeping '
+      'Classical Greek ch as /k/',
+      () {
+        // Pachycladon (Greek pachy- -> /k/) + cheesemanii / cheesemania (Thomas Cheeseman -> /tʃ/).
+        expect(
+          phonemizeScientificNameToKittenIpa('Pachycladon cheesemanii'),
+          'pækˈɪklədɑːn tʃiːzmˈæniːaɪ',
+        );
+        expect(
+          phonemizeScientificNameToKittenIpa('Pachycladon cheesemania'),
+          'pækˈɪklədɑːn tʃiːzmˈeɪniə',
+        );
+        expect(
+          phonemizeScientificNameToKittenIpa('cheesmanii'),
+          'tʃiːzmˈæniːaɪ',
+        );
+        expect(
+          normalizeKittenIpaAffricates('ʧiːz ʤʌmp'),
+          'tʃiːz dʒʌmp',
+        );
+
+        // English & modern eponyms -> /tʃ/.
+        for (final eponym in const [
+          'chapmanii',
+          'churchillii',
+          'chamberlainii',
+          'charlesii',
+          'richardsii',
+          'blanchardii',
+          'chenii',
+          'changii',
+          'fletcheri',
+        ]) {
+          final ipa = phonemizeScientificNameToKittenIpa(eponym);
+          expect(ipa, contains('tʃ'), reason: 'Expected /tʃ/ in "$eponym": $ipa');
+          _expectValidKittenIpa(ipa);
+        }
+        // churchillii has two /tʃ/ sounds (`ch` + `ch`).
+        expect(
+          'tʃ'.allMatches(phonemizeScientificNameToKittenIpa('churchillii')),
+          hasLength(2),
+        );
+
+        // Geographic epithets -> /tʃ/.
+        for (final toponym in const [
+          'chinensis',
+          'chilensis',
+          'chihuahuensis',
+          'chathamensis',
+          'manchurica',
+          'sichuanensis',
+        ]) {
+          final ipa = phonemizeScientificNameToKittenIpa(toponym);
+          expect(
+            ipa,
+            contains('tʃ'),
+            reason: 'Expected /tʃ/ in "$toponym": $ipa',
+          );
+          _expectValidKittenIpa(ipa);
+        }
+
+        // Classical Greek and German ch roots must remain /k/ (no /tʃ/).
+        for (final hardChWord in const [
+          'Pachycladon',
+          'Chilopoda',
+          'Characeae',
+          'Chenopodium',
+          'Monachus',
+          'Echinococcus',
+          'Trichoderma',
+          'Chlamydomonas',
+          'kochii',
+          'bachii',
+        ]) {
+          final ipa = phonemizeScientificNameToKittenIpa(hardChWord);
+          expect(
+            ipa,
+            contains('k'),
+            reason: 'Expected /k/ in "$hardChWord": $ipa',
+          );
+          expect(
+            ipa,
+            isNot(contains('tʃ')),
+            reason: 'Unexpected /tʃ/ in "$hardChWord": $ipa',
+          );
+          _expectValidKittenIpa(ipa);
+        }
+      },
+    );
+
+    test(
+      'handles Greek linking-o, intervocalic rr/rh, German sch/umlauts, '
+      'eponym ng/g, missing suffixes, abbreviations, and virus descriptors',
+      () {
+        final expectedCases = <String, String>{
+          // Greek linking-o shortens to /ɑː/ under antepenult stress, while
+          // keeping /oʊ/ before consonant+hiatus (-iae/-ium).
+          'Diplodocus carnegii': 'dɪplˈɑːdoʊkəs kɑːɹnˈɛɡiːaɪ',
+          'Trichophyton rubrum': 'tɹɪkˈɑːfɪtɑːn ɹˈuːbɹəm',
+          'Phytophthora infestans': 'faɪtˈɑːfθoʊɹə ɪnfˈɛstæns',
+          'Palaeognathae': 'pˌeɪliˈɑːɡnəθiː',
+          'Streptococcus pneumoniae': 'stɹˌɛptoʊkˈɑːkəs nuːmˈoʊniiː',
+          'Rhizobium leguminosarum': 'ɹaɪzˈoʊbiəm lˌɛɡʊmɪnˈɑːsəɹəm',
+          'Rhizopus stolonifer': 'ɹˈaɪzoʊpəs stoʊlˈɑːnɪfɚ',
+
+          // Medial unstressed linking-o before st/sp, intervocalic rr/rh.
+          'Deuterostomia': 'dˌjuːtɪɹoʊstˈoʊmiə',
+          'Branchiostoma': 'bɹˌænkioʊstˈoʊmə',
+          'Peronospora': 'pˌɛɹoʊnoʊspˈɔːɹə',
+          'Lumbricus terrestris': 'lˈʌmbɹɪkəs tɛɹˈɛstɹɪs',
+          'Antirrhinum majus': 'æntɪɹˈaɪnəm mˈeɪdʒəs',
+          'Euphorbia pulcherrima': 'juːfˈɔːɹbiə pʌlkˈɛɹɪmə',
+          'Oncorhynchus mykiss': 'ɑːnkoʊɹˈɪŋkəs mˈaɪkɪs',
+          'Bradyrhizobium': 'bɹˌædɪɹɪzˈoʊbiəm',
+
+          // Word-initial oo-, hard/soft g, medial -gnatha, initial bd-, syn/dys/cylindr.
+          'Oomycota': 'ˌoʊoʊmaɪkˈoʊtə',
+          'Oomycetes': 'ˌoʊoʊmaɪsˈiːtiːz',
+          'Algae': 'ˈældʒiː',
+          'Ginkgoaceae': 'ɡˌɪŋkoʊˈeɪsiː',
+          'Eggerthella': 'ɛɡɜːɹθˈɛlə',
+          'Entognatha': 'ɛntˈɑːɡnəθə',
+          'Chaetognatha': 'kiːtˈɑːɡnəθə',
+          'Bdellovibrio': 'dˌɛloʊvˈɪbɹioʊ',
+          'Anabaena cylindrica': 'ənəbˈiːnə sɪlˈɪndɹɪkə',
+          'Synechococcus': 'sˌɪnɪkoʊkˈɑːkəs',
+          'Synapsida': 'sɪnˈæpsɪdə',
+          'Shigella dysenteriae': 'ʃɪɡˈɛlə dˌɪsɛntˈɪɹiiː',
+
+          // Expanded taxonomic suffixes and vowel hiatus rules.
+          'Magnolia grandiflora': 'mæɡnˈoʊliə ɡɹˌændɪflˈɔːɹə',
+          'Agaricus bisporus': 'əɡˈæɹɪkəs bɪspˈɔːɹəs',
+          'Treponema pallidum': 'tɹˌɛpoʊnˈiːmə pˈælɪdəm',
+          'Nematoda': 'nˌɛmətˈoʊdə',
+          'Plantago': 'plæntˈeɪɡoʊ',
+          'Ustilago maydis': 'ʌstɪlˈeɪɡoʊ mˈeɪdɪs',
+          'Tricholoma': 'tɹˌɪkoʊlˈoʊmə',
+          'Leptospira': 'lˌɛptoʊspˈaɪɹə',
+          'Hepatitis B virus': 'hˌɛpətˈaɪtɪs bˈiː vˈaɪɹəs',
+          'Equisetum arvense': 'ɪkwɪsˈiːtəm ɑːɹvˈɛnsi',
+          'Neisseria gonorrhoeae': 'naɪsˈɪɹiə ɡˌɑːnɑːɹˈiːi',
+          'Osteichthyes': 'ˌɑːstiˈɪkθiiːz',
+          'Narcissus poeticus': 'nɑːɹsˈɪsəs poʊˈɛtɪkəs',
+          'Cryptococcus neoformans': 'kɹˌɪptoʊkˈɑːkəs nˌioʊfˈɔːɹmæns',
+          'Takifugu rubripes': 'təkˈɪfʊɡuː ɹˈuːbɹɪpiːz',
+          'Komagataella phaffii': 'kˌɑːməɡətəˈɛlə fˈæfiːaɪ',
+          'aegyptiaca': 'iːdʒɪptˈaɪəkə',
+          'pyrenaica': 'pˌaɪɹɪnˈeɪɪkə',
+
+          // Eponyms, toponyms, German sch/tsch/umlauts, and Greek controls.
+          'Welwitschia mirabilis': 'wɛlwˈɪtʃiə mɪɹˈæbɪlɪs',
+          'Chinchilla lanigera': 'tʃɪntʃˈɪlə lənˈɪdʒɪɹə',
+          'Moschus': 'mˈɑːskəs',
+          'Actinopterygii': 'ˌæktɪnɑːptɪɹˈɪdʒiːaɪ',
+          'Sarcopterygii': 'sˌɑːɹkoʊptɪɹˈɪdʒiːaɪ',
+          'fischeri': 'fˈɪʃɪɹaɪ',
+          'schmidtii': 'ʃmˈɪtiːaɪ',
+          'schneideri': 'ʃnˈaɪdɪɹaɪ',
+          'schulzii': 'ʃˈʌlziːaɪ',
+          'buschii': 'bˈʌʃiːaɪ',
+          'flemingii': 'flɪmˈɪŋiːaɪ',
+          'wyomingensis': 'wˌaɪoʊmɪŋˈɛnsɪs',
+          'heidelbergensis': 'hˌaɪdɛlbɜːɹɡˈɛnsɪs',
+          'thunbergii': 'θʌnbˈɜːɹɡiːaɪ',
+          'galapagensis': 'ɡˌæləpəɡˈɛnsɪs',
+          'Elaeis guineensis': 'ɪlˈiːɪs ɡˌɪniˈɛnsɪs',
+          'guentheri': 'ɡˈuːnθɪɹaɪ',
+          'muelleri': 'mˈuːlɪɹaɪ',
+          'kruegeri': 'kɹˈuːɡɪɹaɪ',
+          'wrightii': 'ɹˈaɪtiːaɪ',
+          'cartwrightii': 'kɑːɹtɹˈaɪtiːaɪ',
+          'knightii': 'nˈaɪtiːaɪ',
+          'Naegleria fowleri': 'niːɡlˈɪɹiə fˈaʊlɪɹaɪ',
+          'taylori': 'tˈeɪloʊɹaɪ',
+          'harveyi': 'hˈɑːɹviaɪ',
+          'shawii': 'ʃˈɔːiːaɪ',
+          'okinawensis': 'oʊkˌɪnəwˈɛnsɪs',
+          'Ehrlichia': 'ɛɹlˈɪkiə',
+          'johnsonii': 'dʒɑːnsˈɑːniːaɪ',
+          'Faecalibacterium prausnitzii': 'fˌiːkəlɪbæktˈɪɹiəm pɹɔːsnˈɪtsiːaɪ',
+          'Gaeumannomyces graminis': 'ɡˌɔɪmænoʊmˈaɪsiːz ɡɹˈæmɪnɪs',
+          'kobayashii': 'kˌɑːbəjˈæʃiːaɪ',
+          'taiwanensis': 'tˌaɪwənˈɛnsɪs',
+          'thailandensis': 'tˌaɪlændˈɛnsɪs',
+          'shigae': 'ʃˈɪɡiː',
+
+          // Abbreviations, hybrids, viruses, and iconic irregulars.
+          'Xanthomonas oryzae pv. oryzae':
+              'zˌænθoʊmˈoʊnəs ˈɑːɹɪziː pˈæθoʊvˌɑːɹ ˈɑːɹɪziː',
+          'Brucella melitensis bv. 1':
+              'bɹʊsˈɛlə mˌɛlɪtˈɛnsɪs bˈaɪoʊvˌɑːɹ wˈʌn',
+          'Brassica oleracea cv. Capitata':
+              'bɹˈæsɪkə oʊlɪɹˈeɪsiə kˈʌltɪvˌɑːɹ kˌæpɪtˈeɪtə',
+          'Bacillus sp. nov.': 'bəsˈɪləs spˈiːʃiːz nˈoʊvə',
+          'Citrus × sinensis': 'sˈɪtɹəs ˈɛks sɪnˈɛnsɪs',
+          'Severe acute respiratory syndrome coronavirus 2':
+              'sɪvˈɪɹ əkjˈuːt ɹˈɛspɪɹətˌɔːɹi sˈɪndɹoʊm kəɹˈoʊnəvˌaɪɹəs tˈuː',
+          'Tobacco mosaic virus': 'toʊbˈækoʊ moʊzˈeɪɪk vˈaɪɹəs',
+          'Human immunodeficiency virus 1':
+              'hjˈuːmən ɪmjˌuːnoʊdɪfˈɪʃənsi vˈaɪɹəs wˈʌn',
+          'Zaire ebolavirus': 'zɑːˈɪɹ ɪbˈoʊləvˌaɪɹəs',
+          'Iguana iguana': 'ɪɡwˈɑːnə ɪɡwˈɑːnə',
+          'Primates': 'pɹaɪmˈeɪtiːz',
+          'Helicobacter pylori': 'hˌɛlɪkoʊbˈæktɚ paɪlˈɔːɹaɪ',
+          'Campylobacter jejuni': 'kˌæmpɪloʊbˈæktɚ dʒɪdʒˈuːnaɪ',
+          'Bacillus anthracis': 'bəsˈɪləs ænθɹˈeɪsɪs',
+          'Pneumocystis jirovecii': 'nˌuːmoʊsˈɪstɪs jˌɪɹoʊvˈɛtsiːaɪ',
+          'Limosilactobacillus reuteri': 'lˌɪmoʊsɪlæktoʊbəsˈɪləs ɹˈɔɪtɪɹaɪ',
+          'Penicillium roqueforti': 'pˌɛnɪsˈɪliəm ɹˌoʊkfˈɔːɹtaɪ',
+          'Boletus edulis': 'boʊlˈiːtəs ˈɛdʊlɪs',
+          'Euglena gracilis': 'juːɡlˈiːnə ɡɹˈæsɪlɪs',
+        };
+
+        for (final entry in expectedCases.entries) {
+          final ipa = phonemizeScientificNameToKittenIpa(entry.key);
+          expect(ipa, entry.value, reason: 'Input: ${entry.key}');
+          _expectValidKittenIpa(ipa);
+        }
+      },
+    );
 
     test('validates all outputs across diverse scientific names and enforces '
         '380-rune cap', () {

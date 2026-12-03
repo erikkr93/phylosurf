@@ -6,6 +6,9 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+/// Default KittenTTS speaker ID (`3: Voice 3 (Female)`).
+const int kDefaultKittenSpeakerId = 3;
+
 enum KittenModelStage { checking, downloading, extracting, ready }
 
 class KittenModelProgress {
@@ -34,29 +37,143 @@ class KittenModelPaths {
   final String tokensPath;
 }
 
+class KittenModelSpec {
+  const KittenModelSpec({
+    required this.id,
+    required this.displayName,
+    required this.subtitle,
+    required this.parametersLabel,
+    required this.approxSizeMb,
+    required this.modelFileName,
+    required this.downloadUrl,
+  });
+
+  final String id;
+  final String displayName;
+  final String subtitle;
+  final String parametersLabel;
+  final double approxSizeMb;
+  final String modelFileName;
+  final String downloadUrl;
+
+  Uri get downloadUri => Uri.parse(downloadUrl);
+}
+
+class KittenModelCatalog {
+  const KittenModelCatalog._();
+
+  static const KittenModelSpec nanoV02Fp16 = KittenModelSpec(
+    id: 'kitten-nano-en-v0_2-fp16',
+    displayName: 'KittenTTS Nano v0.2 (fp16)',
+    subtitle: 'Smallest v0.2 fp16 model',
+    parametersLabel: '~15M params',
+    approxSizeMb: 25.4,
+    modelFileName: 'model.fp16.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_2-fp16.tar.bz2',
+  );
+
+  static const KittenModelSpec nanoV08Int8 = KittenModelSpec(
+    id: 'kitten-nano-en-v0_8-int8',
+    displayName: 'KittenTTS Nano v0.8 (int8)',
+    subtitle: 'v0.8 architecture, int8 quantized',
+    parametersLabel: '~15M params',
+    approxSizeMb: 29.8,
+    modelFileName: 'model.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2',
+  );
+
+  static const KittenModelSpec microV08 = KittenModelSpec(
+    id: 'kitten-micro-en-v0_8',
+    displayName: 'KittenTTS Micro v0.8 (int8)',
+    subtitle: 'Balanced quality & size, int8 quantized',
+    parametersLabel: '~40M params',
+    approxSizeMb: 42.4,
+    modelFileName: 'model.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-micro-en-v0_8.tar.bz2',
+  );
+
+  static const KittenModelSpec nanoV08Fp32 = KittenModelSpec(
+    id: 'kitten-nano-en-v0_8-fp32',
+    displayName: 'KittenTTS Nano v0.8 (fp32)',
+    subtitle: 'Full fp32 precision (app default)',
+    parametersLabel: '~15M params',
+    approxSizeMb: 60.9,
+    modelFileName: 'model.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-fp32.tar.bz2',
+  );
+
+  static const KittenModelSpec miniV08 = KittenModelSpec(
+    id: 'kitten-mini-en-v0_8',
+    displayName: 'KittenTTS Mini v0.8 (int8)',
+    subtitle: 'Largest v0.8 model, highest v0.8 capacity',
+    parametersLabel: '~80M params',
+    approxSizeMb: 64.4,
+    modelFileName: 'model.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-mini-en-v0_8.tar.bz2',
+  );
+
+  static const KittenModelSpec miniV01Fp16 = KittenModelSpec(
+    id: 'kitten-mini-en-v0_1-fp16',
+    displayName: 'KittenTTS Mini v0.1 (fp16)',
+    subtitle: 'Full fp16 80M reference model',
+    parametersLabel: '~80M params',
+    approxSizeMb: 149.4,
+    modelFileName: 'model.fp16.onnx',
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-mini-en-v0_1-fp16.tar.bz2',
+  );
+
+  static const List<KittenModelSpec> all = [
+    nanoV02Fp16,
+    nanoV08Int8,
+    microV08,
+    nanoV08Fp32,
+    miniV08,
+    miniV01Fp16,
+  ];
+}
+
 class KittenModelManager {
-  static const String modelId = 'kitten-nano-en-v0_2-fp16';
-  static const String modelFileName = 'model.fp16.onnx';
+  static const String modelId = 'kitten-nano-en-v0_8-fp32';
+  static const String modelFileName = 'model.onnx';
   static const String voicesFileName = 'voices.bin';
   static const String tokensFileName = 'tokens.txt';
 
-  static final Uri defaultDownloadUri = Uri.parse(
-    'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_2-fp16.tar.bz2',
-  );
+  static const List<String> _obsoleteModelIds = [
+    'kitten-nano-en-v0_2-fp16',
+    'kitten-micro-en-v0_8',
+  ];
+
+  static final Uri defaultDownloadUri =
+      KittenModelCatalog.nanoV08Fp32.downloadUri;
 
   KittenModelManager({
+    KittenModelSpec? spec,
     http.Client? client,
     Future<Directory> Function()? baseDirProvider,
     Uri? downloadUri,
-  }) : _client = client ?? http.Client(),
+    this.cleanupObsoleteModels = true,
+  }) : _spec = spec ?? KittenModelCatalog.nanoV08Fp32,
+       _client = client ?? http.Client(),
        _ownsClient = client == null,
        _baseDirProvider = baseDirProvider ?? getApplicationSupportDirectory,
-       _downloadUri = downloadUri ?? defaultDownloadUri;
+       _downloadUri =
+           downloadUri ??
+           (spec ?? KittenModelCatalog.nanoV08Fp32).downloadUri;
 
+  final KittenModelSpec _spec;
   final http.Client _client;
   final bool _ownsClient;
   final Future<Directory> Function() _baseDirProvider;
   final Uri _downloadUri;
+  final bool cleanupObsoleteModels;
+
+  KittenModelSpec get spec => _spec;
 
   Future<KittenModelPaths>? _inFlightEnsure;
   final List<void Function(KittenModelProgress progress)> _progressListeners =
@@ -72,7 +189,7 @@ class KittenModelManager {
   /// and are non-empty, or `null` otherwise.
   Future<KittenModelPaths?> getReadyModelPaths() async {
     final modelsRoot = await _resolveModelsRoot();
-    final targetDir = p.join(modelsRoot.path, modelId);
+    final targetDir = p.join(modelsRoot.path, _spec.id);
     final paths = _pathsForDirectory(targetDir);
 
     if (await _isNonEmptyFile(paths.modelPath) &&
@@ -83,8 +200,17 @@ class KittenModelManager {
     return null;
   }
 
-  /// Ensures the KittenTTS Nano model files are downloaded, extracted, and
-  /// ready on disk. Concurrent calls share a single in-flight operation.
+  /// Deletes the cached model directory for [_spec] if it exists.
+  Future<void> deleteCachedModel() async {
+    final modelsRoot = await _resolveModelsRoot();
+    final targetDir = Directory(p.join(modelsRoot.path, _spec.id));
+    if (targetDir.existsSync()) {
+      await targetDir.delete(recursive: true);
+    }
+  }
+
+  /// Ensures the configured KittenTTS model files are downloaded, extracted,
+  /// and ready on disk. Concurrent calls share a single in-flight operation.
   Future<KittenModelPaths> ensureModelReady({
     void Function(KittenModelProgress progress)? onProgress,
   }) async {
@@ -143,11 +269,11 @@ class KittenModelManager {
     }
 
     final archivePartFile = File(
-      p.join(modelsRoot.path, '$modelId.tar.bz2.part'),
+      p.join(modelsRoot.path, '${_spec.id}.tar.bz2.part'),
     );
-    final tempTarFile = File(p.join(modelsRoot.path, '$modelId.tar.part'));
-    final stagingDir = Directory(p.join(modelsRoot.path, '$modelId.staging'));
-    final targetDir = Directory(p.join(modelsRoot.path, modelId));
+    final tempTarFile = File(p.join(modelsRoot.path, '${_spec.id}.tar.part'));
+    final stagingDir = Directory(p.join(modelsRoot.path, '${_spec.id}.staging'));
+    final targetDir = Directory(p.join(modelsRoot.path, _spec.id));
 
     try {
       if (archivePartFile.existsSync()) {
@@ -217,11 +343,13 @@ class KittenModelManager {
       final archivePath = archivePartFile.path;
       final stagingPath = stagingDir.path;
       final tempTarPath = tempTarFile.path;
+      final targetModelFileName = _spec.modelFileName;
       await Isolate.run(
         () => _extractRequiredModelFiles(
           archivePath: archivePath,
           stagingDirPath: stagingPath,
           tempTarPath: tempTarPath,
+          targetModelFileName: targetModelFileName,
         ),
       );
 
@@ -229,6 +357,9 @@ class KittenModelManager {
         await targetDir.delete(recursive: true);
       }
       await stagingDir.rename(targetDir.path);
+      if (cleanupObsoleteModels) {
+        await _cleanupObsoleteModels(modelsRoot);
+      }
 
       final readyPaths = _pathsForDirectory(targetDir.path);
       _emitProgress(
@@ -258,6 +389,22 @@ class KittenModelManager {
     }
   }
 
+  Future<void> _cleanupObsoleteModels(Directory modelsRoot) async {
+    for (final obsoleteId in _obsoleteModelIds) {
+      if (obsoleteId == _spec.id) {
+        continue;
+      }
+      final obsoleteDir = Directory(p.join(modelsRoot.path, obsoleteId));
+      if (obsoleteDir.existsSync()) {
+        try {
+          await obsoleteDir.delete(recursive: true);
+        } catch (_) {
+          // Best-effort cleanup of previous model versions.
+        }
+      }
+    }
+  }
+
   Future<Directory> _resolveModelsRoot() async {
     final baseDir = await _baseDirProvider();
     return Directory(p.join(baseDir.path, 'tts_models'));
@@ -266,7 +413,7 @@ class KittenModelManager {
   KittenModelPaths _pathsForDirectory(String dirPath) {
     return KittenModelPaths(
       directory: dirPath,
-      modelPath: p.join(dirPath, modelFileName),
+      modelPath: p.join(dirPath, _spec.modelFileName),
       voicesPath: p.join(dirPath, voicesFileName),
       tokensPath: p.join(dirPath, tokensFileName),
     );
@@ -284,16 +431,11 @@ class KittenModelManager {
   }
 }
 
-const Set<String> _requiredModelFileNames = {
-  KittenModelManager.modelFileName,
-  KittenModelManager.voicesFileName,
-  KittenModelManager.tokensFileName,
-};
-
 void _extractRequiredModelFiles({
   required String archivePath,
   required String stagingDirPath,
   required String tempTarPath,
+  required String targetModelFileName,
 }) {
   final stagingDir = Directory(stagingDirPath);
   if (stagingDir.existsSync()) {
@@ -316,6 +458,7 @@ void _extractRequiredModelFiles({
       bz2Input.closeSync();
     }
 
+    var extractedExactModel = false;
     final tarInput = InputFileStream(tempTarPath);
     try {
       TarDecoder().decodeStream(
@@ -334,11 +477,21 @@ void _extractRequiredModelFiles({
           }
 
           final fileName = p.basename(normalized);
-          if (!_requiredModelFileNames.contains(fileName)) {
+          final String outputFileName;
+          if (fileName == KittenModelManager.voicesFileName) {
+            outputFileName = KittenModelManager.voicesFileName;
+          } else if (fileName == KittenModelManager.tokensFileName) {
+            outputFileName = KittenModelManager.tokensFileName;
+          } else if (fileName == targetModelFileName) {
+            outputFileName = targetModelFileName;
+            extractedExactModel = true;
+          } else if (fileName.endsWith('.onnx') && !extractedExactModel) {
+            outputFileName = targetModelFileName;
+          } else {
             return;
           }
 
-          final outPath = p.join(stagingDirPath, fileName);
+          final outPath = p.join(stagingDirPath, outputFileName);
           final outStream = OutputFileStream(outPath);
           try {
             entry.writeContent(outStream);
@@ -351,8 +504,13 @@ void _extractRequiredModelFiles({
       tarInput.closeSync();
     }
 
+    final requiredFileNames = [
+      targetModelFileName,
+      KittenModelManager.voicesFileName,
+      KittenModelManager.tokensFileName,
+    ];
     final missingOrEmpty = <String>[];
-    for (final fileName in _requiredModelFileNames) {
+    for (final fileName in requiredFileNames) {
       final extractedFile = File(p.join(stagingDirPath, fileName));
       if (!extractedFile.existsSync() || extractedFile.lengthSync() <= 0) {
         missingOrEmpty.add(fileName);
