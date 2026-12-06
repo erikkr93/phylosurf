@@ -124,7 +124,7 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
   Future<SynthesizedAudio> synthesize({
     required List<int> phonemeCodepoints,
     int sid = kDefaultKittenSpeakerId,
-    double speed = 0.92,
+    double speed = kDefaultKittenSpeechSpeed,
   }) async {
     requests.add(
       _RecordedSynthesis(
@@ -346,9 +346,11 @@ void main() {
         final spec = KittenModelCatalog.nanoV08Fp32;
         expect(controller.stateFor(spec.id).isDownloaded, isFalse);
 
+        expect(controller.speed, closeTo(1.10, 1e-9));
+        expect(controller.speed, kDefaultKittenSpeechSpeed);
         controller.setInputText('Basidiomycota');
         controller.setSpeakerId(5);
-        controller.setSpeed(1.10);
+        controller.setSpeed(1.20);
 
         final expectedIpa = controller.effectiveIpa;
         final expectedCodepoints = controller.effectiveCodepoints;
@@ -366,7 +368,7 @@ void main() {
           withKittenTerminalPunctuation(expectedCodepoints),
         );
         expect(synth.requests.single.sid, 5);
-        expect(synth.requests.single.speed, closeTo(1.10, 1e-9));
+        expect(synth.requests.single.speed, closeTo(1.20, 1e-9));
 
         expect(player.playedWavBytes, hasLength(1));
         expect(

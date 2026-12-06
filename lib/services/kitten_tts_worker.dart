@@ -26,7 +26,7 @@ abstract class KittenSynthesizer {
   Future<SynthesizedAudio> synthesize({
     required List<int> phonemeCodepoints,
     int sid = kDefaultKittenSpeakerId,
-    double speed = 0.92,
+    double speed = kDefaultKittenSpeechSpeed,
   });
 
   Future<void> close();
@@ -253,7 +253,7 @@ class KittenTtsWorker implements KittenSynthesizer {
   Future<SynthesizedAudio> synthesize({
     required List<int> phonemeCodepoints,
     int sid = kDefaultKittenSpeakerId,
-    double speed = 0.92,
+    double speed = kDefaultKittenSpeechSpeed,
   }) {
     final port = _commandPort;
     if (port == null || _isClosing) {
@@ -432,7 +432,8 @@ void _kittenWorkerMain(_KittenWorkerInit init) {
         }
         final codepoints = (message['codepoints'] as List).cast<int>();
         final sid = message['sid'] as int? ?? kDefaultKittenSpeakerId;
-        final speed = (message['speed'] as num?)?.toDouble() ?? 0.92;
+        final speed =
+            (message['speed'] as num?)?.toDouble() ?? kDefaultKittenSpeechSpeed;
 
         final audio = engine.generateWithConfig(
           text: '',

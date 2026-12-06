@@ -229,7 +229,7 @@ class TtsLabController extends ChangeNotifier {
   String _customIpa = '';
   bool _boundaryCleanupEnabled = true;
   int _speakerId = kDefaultKittenSpeakerId;
-  double _speed = 0.92;
+  double _speed = kDefaultKittenSpeechSpeed;
 
   String? _activeModelId;
   String? _loadedModelId;

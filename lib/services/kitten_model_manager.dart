@@ -9,6 +9,9 @@ import 'package:path_provider/path_provider.dart';
 /// Default KittenTTS speaker ID (`3: Voice 3 (Female)`).
 const int kDefaultKittenSpeakerId = 3;
 
+/// Default KittenTTS speech rate multiplier (`1.10x`).
+const double kDefaultKittenSpeechSpeed = 1.10;
+
 enum KittenModelStage { checking, downloading, extracting, ready }
 
 class KittenModelProgress {
@@ -209,6 +212,30 @@ class KittenModelManager {
     }
   }
 
+  /// Returns the total size in bytes of files inside the cached model
+  /// directory for [_spec], or `null` if the directory does not exist.
+  Future<int?> getCachedModelSizeBytes() async {
+    final modelsRoot = await _resolveModelsRoot();
+    final targetDir = Directory(p.join(modelsRoot.path, _spec.id));
+    if (!targetDir.existsSync()) {
+      return null;
+    }
+    var totalBytes = 0;
+    await for (final entity in targetDir.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is File) {
+        try {
+          totalBytes += await entity.length();
+        } catch (_) {
+          // Ignore transient stat errors.
+        }
+      }
+    }
+    return totalBytes;
+  }
+
   /// Ensures the configured KittenTTS model files are downloaded, extracted,
   /// and ready on disk. Concurrent calls share a single in-flight operation.
   Future<KittenModelPaths> ensureModelReady({
@@ -306,27 +333,44 @@ class KittenModelManager {
 
       final totalBytes = response.contentLength;
       var receivedBytes = 0;
+      final throttleWatch = Stopwatch()..start();
+      var lastEmittedBytes = -1;
+
+      void emitDownloadProgress() {
+        final mb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
+        final double? fraction = (totalBytes != null && totalBytes > 0)
+            ? (receivedBytes / totalBytes).clamp(0.0, 1.0) * 0.85
+            : null;
+        final totalLabel = (totalBytes != null && totalBytes > 0)
+            ? ' / ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+            : ' MB';
+
+        _emitProgress(
+          KittenModelProgress(
+            stage: KittenModelStage.downloading,
+            message: 'Downloading voice model ($mb$totalLabel)...',
+            fraction: fraction,
+          ),
+        );
+        lastEmittedBytes = receivedBytes;
+        throttleWatch.reset();
+      }
+
       final sink = archivePartFile.openWrite();
       try {
         await for (final chunk in response.stream) {
           sink.add(chunk);
           receivedBytes += chunk.length;
 
-          final mb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
-          final double? fraction = (totalBytes != null && totalBytes > 0)
-              ? (receivedBytes / totalBytes).clamp(0.0, 1.0) * 0.85
-              : null;
-          final totalLabel = (totalBytes != null && totalBytes > 0)
-              ? ' / ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
-              : ' MB';
-
-          _emitProgress(
-            KittenModelProgress(
-              stage: KittenModelStage.downloading,
-              message: 'Downloading voice model ($mb$totalLabel)...',
-              fraction: fraction,
-            ),
-          );
+          final isFinalChunk = totalBytes != null &&
+              totalBytes > 0 &&
+              receivedBytes >= totalBytes;
+          if (isFinalChunk || throttleWatch.elapsedMilliseconds >= 100) {
+            emitDownloadProgress();
+          }
+        }
+        if (receivedBytes > 0 && lastEmittedBytes != receivedBytes) {
+          emitDownloadProgress();
         }
       } finally {
         await sink.close();
@@ -344,13 +388,11 @@ class KittenModelManager {
       final stagingPath = stagingDir.path;
       final tempTarPath = tempTarFile.path;
       final targetModelFileName = _spec.modelFileName;
-      await Isolate.run(
-        () => _extractRequiredModelFiles(
-          archivePath: archivePath,
-          stagingDirPath: stagingPath,
-          tempTarPath: tempTarPath,
-          targetModelFileName: targetModelFileName,
-        ),
+      await _runExtractInIsolate(
+        archivePath: archivePath,
+        stagingDirPath: stagingPath,
+        tempTarPath: tempTarPath,
+        targetModelFileName: targetModelFileName,
       );
 
       if (targetDir.existsSync()) {
@@ -429,6 +471,22 @@ class KittenModelManager {
       listener(progress);
     }
   }
+}
+
+Future<void> _runExtractInIsolate({
+  required String archivePath,
+  required String stagingDirPath,
+  required String tempTarPath,
+  required String targetModelFileName,
+}) {
+  return Isolate.run(
+    () => _extractRequiredModelFiles(
+      archivePath: archivePath,
+      stagingDirPath: stagingDirPath,
+      tempTarPath: tempTarPath,
+      targetModelFileName: targetModelFileName,
+    ),
+  );
 }
 
 void _extractRequiredModelFiles({

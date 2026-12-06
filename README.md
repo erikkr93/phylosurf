@@ -10,6 +10,14 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
 
+## What's New in v1.3.0
+- **Major UI Overhaul Across Android, Windows, and macOS**:
+  - **Android**: Edge-to-edge UI, adaptive & monochrome icons, Android 12+ splash screen, swipeable Inspector bottom sheet, persistent bookmarks & recents, haptics, native sharing, and sync wake-lock.
+  - **Windows & macOS Desktop**: 2D grab-to-pan tree navigation (mouse drag, `Space+drag`, and macOS 2-finger trackpad diagonal scrolling with inertia), resizable split-pane layout, anchored search popover with full keyboard navigation, right-click clade context menus (*Focus Clade*, expand/collapse, copy, external links), Settings dialog, bookmarks & recents, and Mouse 4/5 navigation.
+  - **Native macOS Polish**: Regenerated Apple HIG squircle app icons, native 7-menu `PlatformMenuBar`, window frame autosave, Reveal in Finder, native macOS Share sheet, and standard `⌘`/`⌥` shortcuts.
+- **Taxonomic-Rank-Aware Search Ranking**: Prioritizes exact taxon name matches and exact binomial species matches first (ordered highest taxonomic rank first among ties), then ranks prefix and fuzzy matches using the official NCBI taxonomic rank hierarchy.
+- **TTS Refinement & Debug-Only Validation Lab**: Updated the default KittenTTS speech rate to `1.10x` across all platforms, added `'unidentified'` to the English descriptor dictionary, and restricted the TTS Validation Lab strictly to local Debug builds so it is excluded from release packages.
+
 ## What's New in v1.2.0
 - **KittenTTS Nano v0.8 fp32 & Voice 3 (Female) Default**: Switched the default offline neural voice model to **KittenTTS Nano v0.8 fp32** (`kitten-nano-en-v0_8-fp32`) using **Voice 3 (Female)** for cleaner, artifact-free pronunciation, with automatic cleanup of older cached default models.
 - **Audio Boundary Artifact Cleanup**: Added terminal stop punctuation, leading/trailing pop trimming, raised-cosine fades, and silence padding to eliminate start/end clicks across KittenTTS models.
@@ -45,23 +53,24 @@ flutter test
 flutter run
 ```
 
+- **Windows TTS Validation Lab (local Debug only, excluded from release packages)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\build_tts_lab_windows.ps1
+  ```
+  Outputs `build\tts_lab\windows\Debug\phylosurf_tts_lab.exe` without overwriting `phylosurf.exe`.
+
 ### Build Release Packages
 - **Windows (installer + portable ZIP)**:
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Rebuild
   ```
-- **Windows TTS Validation Lab (separate binary)**:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\build_tts_lab_windows.ps1
-  ```
-  Outputs `build\tts_lab\windows\Debug\phylosurf_tts_lab.exe` (or pass `-Mode Release` for `build\tts_lab\windows\Release\phylosurf_tts_lab.exe`) without overwriting `phylosurf.exe`.
 - **Android APK**:
   ```bash
-  flutter build apk --release
+  flutter build apk --release -t lib/main.dart
   ```
 - **macOS App** *(requires macOS)*:
   ```bash
-  flutter build macos --release
+  flutter build macos --release -t lib/main.dart
   ```
 
 ## Releasing via GitHub Actions

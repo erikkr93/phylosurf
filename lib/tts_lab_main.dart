@@ -1,11 +1,20 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:material_ui/material_ui.dart';
 
 import 'services/kitten_model_manager.dart';
 import 'tts_lab/tts_lab_controller.dart';
+import 'utils/platform_shortcuts.dart';
 
-void main() => runApp(const TtsValidationLabApp());
+void main() {
+  if (!kDebugMode) {
+    throw UnsupportedError(
+      'PhyloSurf TTS Validation Lab is only available in local debug builds.',
+    );
+  }
+  runApp(const TtsValidationLabApp());
+}
 
 /// Standalone desktop validation app for comparing KittenTTS model variants,
 /// inspecting phonemizer IPA output, and A/B testing against OS TTS.
@@ -247,7 +256,8 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
               child: SelectableText(
                 autoIpa.isEmpty ? '(empty)' : autoIpa,
                 style: theme.textTheme.bodyLarge?.copyWith(
-                  fontFamily: 'monospace',
+                  fontFamily: monospaceFontFamily,
+                  fontFamilyFallback: kMonospaceFontFamilyFallback,
                   color: autoIpa.isEmpty
                       ? colorScheme.onSurfaceVariant
                       : colorScheme.onSurface,
@@ -302,7 +312,8 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
                       controller: _customIpaController,
                       onChanged: _controller.setCustomIpa,
                       style: theme.textTheme.bodyLarge?.copyWith(
-                        fontFamily: 'monospace',
+                        fontFamily: monospaceFontFamily,
+                        fontFamilyFallback: kMonospaceFontFamilyFallback,
                       ),
                       decoration: const InputDecoration(
                         labelText: 'Custom KittenTTS IPA',
@@ -669,7 +680,8 @@ class _ModelComparisonCard extends StatelessWidget {
                 Text(
                   spec.id,
                   style: theme.textTheme.labelSmall?.copyWith(
-                    fontFamily: 'monospace',
+                    fontFamily: monospaceFontFamily,
+                    fontFamilyFallback: kMonospaceFontFamilyFallback,
                     color: colorScheme.onSurfaceVariant,
                   ),
                 ),

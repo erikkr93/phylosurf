@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <cwchar>
+
 #include "resource.h"
 
 namespace {
@@ -17,6 +19,8 @@ namespace {
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
+constexpr int kMinWindowWidth = 760;
+constexpr int kMinWindowHeight = 520;
 
 /// Registry key for app theme preference.
 ///
@@ -212,6 +216,23 @@ Win32Window::MessageHandler(HWND hwnd,
         SetFocus(child_content_);
       }
       return 0;
+
+    case WM_GETMINMAXINFO: {
+      auto* minmax = reinterpret_cast<MINMAXINFO*>(lparam);
+      UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      double scale_factor = dpi / 96.0;
+      minmax->ptMinTrackSize.x = Scale(kMinWindowWidth, scale_factor);
+      minmax->ptMinTrackSize.y = Scale(kMinWindowHeight, scale_factor);
+      return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+      if (lparam != 0 &&
+          std::wcscmp(reinterpret_cast<LPCWSTR>(lparam),
+                      L"ImmersiveColorSet") == 0) {
+        UpdateTheme(hwnd);
+      }
+      break;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);

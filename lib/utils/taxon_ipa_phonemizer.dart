@@ -3322,6 +3322,7 @@ const Map<String, String> _knownWordIpa = {
   'eukaryotes': 'jˌuːkˈæɹiˌoʊts',
   'unclassified': 'ʌnklˈæsɪfˌaɪd',
   'uncultured': 'ʌnkˈʌltʃɚd',
+  'unidentified': 'ˌʌnaɪdˈɛntɪfˌaɪd',
   'environmental': 'ɛnvˌaɪɹənmˈɛntəl',
   'sample': 'sˈæmpəl',
   'samples': 'sˈæmpəlz',

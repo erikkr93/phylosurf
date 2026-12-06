@@ -107,10 +107,12 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
-# === Standalone TTS Validation Lab Bundle ===
-# When Flutter targets lib/tts_lab_main.dart, also install a self-contained
-# bundle with its own executable name (phylosurf_tts_lab.exe) and data/ folder
-# under build/tts_lab/windows/<Config>/ so it remains separate from phylosurf.exe.
+# === Standalone TTS Validation Lab Bundle (Debug Only) ===
+# When Flutter targets lib/tts_lab_main.dart in local Debug builds, also install
+# a self-contained bundle with its own executable name (phylosurf_tts_lab.exe)
+# and data/ folder under build/tts_lab/windows/Debug/ so it remains separate
+# from phylosurf.exe. The TTS Validation Lab is intentionally excluded from
+# Profile and Release builds and release packages.
 set(_IS_TTS_LAB_TARGET FALSE)
 set(_GENERATED_CONFIG_FILE "${FLUTTER_MANAGED_DIR}/ephemeral/generated_config.cmake")
 if(EXISTS "${_GENERATED_CONFIG_FILE}")
@@ -122,41 +124,52 @@ if(EXISTS "${_GENERATED_CONFIG_FILE}")
 endif()
 
 if(_IS_TTS_LAB_TARGET)
-  set(TTS_LAB_BUNDLE_DIR "${PROJECT_BUILD_DIR}tts_lab/windows/$<CONFIG>")
+  install(CODE "
+    if(NOT CMAKE_INSTALL_CONFIG_NAME MATCHES \"^([Dd][Ee][Bb][Uu][Gg])$\")
+      message(FATAL_ERROR \"PhyloSurf TTS Validation Lab is local Debug-only and cannot be built in \${CMAKE_INSTALL_CONFIG_NAME} mode.\")
+    endif()
+    "
+    COMPONENT Runtime)
+
+  set(TTS_LAB_BUNDLE_DIR "${PROJECT_BUILD_DIR}tts_lab/windows/Debug")
   set(TTS_LAB_DATA_DIR "${TTS_LAB_BUNDLE_DIR}/data")
 
   install(FILES "$<TARGET_FILE:${BINARY_NAME}>"
     DESTINATION "${TTS_LAB_BUNDLE_DIR}"
     RENAME "phylosurf_tts_lab.exe"
+    CONFIGURATIONS Debug
     COMPONENT Runtime)
 
   install(FILES "${FLUTTER_ICU_DATA_FILE}"
     DESTINATION "${TTS_LAB_DATA_DIR}"
+    CONFIGURATIONS Debug
     COMPONENT Runtime)
 
   install(FILES "${FLUTTER_LIBRARY}"
     DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+    CONFIGURATIONS Debug
     COMPONENT Runtime)
 
   if(PLUGIN_BUNDLED_LIBRARIES)
     install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
       DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+      CONFIGURATIONS Debug
       COMPONENT Runtime)
   endif()
 
   install(DIRECTORY "${NATIVE_ASSETS_DIR}"
     DESTINATION "${TTS_LAB_BUNDLE_DIR}"
+    CONFIGURATIONS Debug
     COMPONENT Runtime)
 
   install(CODE "
-    file(REMOVE_RECURSE \"${PROJECT_BUILD_DIR}tts_lab/windows/\${CMAKE_INSTALL_CONFIG_NAME}/data/${FLUTTER_ASSET_DIR_NAME}\")
-    " COMPONENT Runtime)
+    if(CMAKE_INSTALL_CONFIG_NAME MATCHES \"^([Dd][Ee][Bb][Uu][Gg])$\")
+      file(REMOVE_RECURSE \"${PROJECT_BUILD_DIR}tts_lab/windows/Debug/data/${FLUTTER_ASSET_DIR_NAME}\")
+    endif()
+    "
+    COMPONENT Runtime)
   install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
     DESTINATION "${TTS_LAB_DATA_DIR}"
-    COMPONENT Runtime)
-
-  install(FILES "${AOT_LIBRARY}"
-    DESTINATION "${TTS_LAB_DATA_DIR}"
-    CONFIGURATIONS Profile;Release
+    CONFIGURATIONS Debug
     COMPONENT Runtime)
 endif()

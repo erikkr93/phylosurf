@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Surfboard / leaf silhouette outline -->
+    <path
+        android:pathData="M75.00,33.00 C54.00,36.02 37.70,55.01 33.00,70.46 L37.03,70.63 L37.20,74.66 C52.99,70.80 71.98,54.50 75.00,33.00 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Main phylogenetic trunk -->
+    <path
+        android:pathData="M37.03,70.63 L72.31,35.69"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+
+    <!-- Branching phylogenetic clades -->
+    <path
+        android:pathData="M47.28,60.55 Q48.62,56.18 48.62,52.32 M48.62,52.32 Q48.79,49.80 49.80,47.62 M48.62,53.50 Q47.11,52.32 46.61,50.47 M48.62,55.01 Q49.97,53.66 51.48,52.32 M53.92,53.92 Q55.01,50.30 55.01,46.78 M55.01,46.78 Q55.85,43.75 57.86,41.06 M55.01,47.45 Q54.00,45.77 54.00,44.09 M55.01,48.29 Q56.69,46.44 58.54,44.59 M61.90,46.10 Q62.90,43.08 63.07,40.56 M63.07,40.56 Q63.41,39.05 64.58,37.87 M47.28,60.55 Q51.31,59.88 55.85,60.05 M55.85,60.05 Q59.21,59.71 61.39,58.37 M52.15,59.88 Q54.34,57.86 56.35,55.85 M52.66,59.96 Q54.34,61.06 55.68,62.15 M55.51,52.40 Q59.21,51.31 63.24,50.98 M63.24,50.98 Q66.43,50.14 68.45,48.12 M60.22,51.31 Q62.23,49.80 63.91,48.12 M60.72,51.31 Q62.74,52.66 64.75,53.16 M63.58,44.42 Q67.27,44.09 70.30,42.74"
+        android:strokeWidth="1.35"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Terminal clade nodes -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50.03,52.32 a1.45,1.45 0 1,0 2.90,0 a1.45,1.45 0 1,0 -2.90,0 M57.09,44.59 a1.45,1.45 0 1,0 2.90,0 a1.45,1.45 0 1,0 -2.90,0 M54.90,55.85 a1.45,1.45 0 1,0 2.90,0 a1.45,1.45 0 1,0 -2.90,0 M54.23,62.15 a1.45,1.45 0 1,0 2.90,0 a1.45,1.45 0 1,0 -2.90,0 M62.46,48.12 a1.45,1.45 0 1,0 2.90,0 a1.45,1.45 0 1,0 -2.90,0" />
+</vector>

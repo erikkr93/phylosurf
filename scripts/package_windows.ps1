@@ -1,7 +1,6 @@
 param(
     [switch]$Rebuild,
-    [string]$FlutterBin = "",
-    [switch]$IncludeTtsLab
+    [string]$FlutterBin = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -94,12 +93,6 @@ if ($LASTEXITCODE -ne 0) {
 
 # Clean up staging folder so dist/ only contains final distributables
 Remove-Item -Recurse -Force $StageDir
-
-if ($IncludeTtsLab) {
-    Write-Host ""
-    Write-Host "Building standalone TTS Validation Lab binary..." -ForegroundColor Cyan
-    & (Join-Path $PSScriptRoot "build_tts_lab_windows.ps1") -Mode Release -FlutterBin $FlutterBin
-}
 
 Write-Host ""
 Write-Host "Distribution packages ready in ${DistDir}:" -ForegroundColor Green

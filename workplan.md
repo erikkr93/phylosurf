@@ -1,7 +1,7 @@
 # PhyloSurf — Project Workplan
 
-**Last updated:** 2026-12-03  
-**Current version:** `1.2.0+4`  
+**Last updated:** 2026-12-06  
+**Current version:** `1.3.0+5`  
 **Platforms:** Windows (desktop, packaged), Android (APK built), macOS (configured, built via CI)
 
 ---

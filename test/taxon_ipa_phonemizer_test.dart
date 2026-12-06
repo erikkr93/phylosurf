@@ -61,6 +61,7 @@ void main() {
         'Caenorhabditis elegans': 'sˌiːnoʊɹæbdˈaɪtɪs ˈɛlɪɡænz',
         'Saccharomyces cerevisiae': 'sˌækəɹoʊmˈaɪsiːz sˌɛɹɪvˈɪsiiː',
         'unclassified Bacteria': 'ʌnklˈæsɪfˌaɪd bæktˈɪɹiə',
+        'unidentified Bacteria': 'ˌʌnaɪdˈɛntɪfˌaɪd bæktˈɪɹiə',
         'incertae sedis': 'ɪnsˈɜːɹtiː sˈiːdɪs',
         'Aloe vera': 'ˈæloʊ vˈɪɹə',
         'Ginkgo biloba': 'ɡˈɪŋkoʊ baɪlˈoʊbə',

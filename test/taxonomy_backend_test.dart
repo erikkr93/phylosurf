@@ -255,6 +255,312 @@ void main() {
           subRepo.fuzzySearch('Escherichia coli', hideSubspecies: true);
       expect(filteredResults.map((r) => r.taxId), [562, 561]);
     });
+
+    test(
+        'breaks equal fuzzy search scores by taxonomic rank (higher in tree first), including clades/no rank',
+        () {
+      final rankRepo = TaxonomyRepository.openInMemory();
+      addTearDown(rankRepo.close);
+      TaxonomyRepository.populateFromLines(
+        db: rankRepo.db,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          '2\t|\t1\t|\tsuperkingdom\t|\t\t|\t0\t|',
+          '2759\t|\t1\t|\tdomain\t|\t\t|\t0\t|',
+          '33208\t|\t2759\t|\tkingdom\t|\t\t|\t0\t|',
+          '33213\t|\t33208\t|\tclade\t|\t\t|\t0\t|',
+          '33511\t|\t33213\t|\tclade\t|\t\t|\t0\t|',
+          '7711\t|\t33511\t|\tphylum\t|\t\t|\t0\t|',
+          '40674\t|\t7711\t|\tclass\t|\t\t|\t0\t|',
+          '9443\t|\t40674\t|\torder\t|\t\t|\t0\t|',
+          '9604\t|\t9443\t|\tfamily\t|\t\t|\t0\t|',
+          '186938\t|\t9604\t|\tgenus\t|\t\t|\t0\t|',
+          '32281\t|\t186938\t|\tsubgenus\t|\t\t|\t0\t|',
+          '9606\t|\t32281\t|\tspecies\t|\t\t|\t0\t|',
+          '9607\t|\t9606\t|\tsubspecies\t|\t\t|\t0\t|',
+          '9608\t|\t9606\t|\tno rank\t|\t\t|\t0\t|',
+          '9609\t|\t9606\t|\tstrain\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          // Exact homonym across superkingdom vs genus (both score 1.32).
+          '2\t|\tBacteria\t|\t\t|\tscientific name\t|',
+          '186938\t|\tBacteria\t|\t\t|\tscientific name\t|',
+          // Exact homonym across genus vs subgenus.
+          '186938\t|\tDrosophila\t|\t\t|\tsynonym\t|',
+          '32281\t|\tDrosophila\t|\t\t|\tsynonym\t|',
+          // Identical common name across many ranks (intentional reverse alphabetical names!).
+          '2759\t|\tZetaDomain\t|\t\t|\tscientific name\t|',
+          '33208\t|\tYpsilonKingdom\t|\t\t|\tscientific name\t|',
+          '33213\t|\tXCladeShallow\t|\t\t|\tscientific name\t|',
+          '33511\t|\tWCladeDeep\t|\t\t|\tscientific name\t|',
+          '7711\t|\tVPhylum\t|\t\t|\tscientific name\t|',
+          '40674\t|\tUClass\t|\t\t|\tscientific name\t|',
+          '9443\t|\tTOrder\t|\t\t|\tscientific name\t|',
+          '9604\t|\tSFamily\t|\t\t|\tscientific name\t|',
+          '32281\t|\tRSubgenus\t|\t\t|\tscientific name\t|',
+          '9606\t|\tASpecies\t|\t\t|\tscientific name\t|',
+          '9607\t|\tASubspecies\t|\t\t|\tscientific name\t|',
+          '9608\t|\tAUnrankedBelowSpecies\t|\t\t|\tscientific name\t|',
+          '9609\t|\tAStrain\t|\t\t|\tscientific name\t|',
+          '2759\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '33208\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '33213\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '33511\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '7711\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '40674\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9443\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9604\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '186938\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '32281\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9606\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9607\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9608\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+          '9609\t|\tsharedlabel\t|\t\t|\tcommon name\t|',
+        ],
+      );
+
+      // 1) Homonym: superkingdom Bacteria (2) must beat genus Bacteria (186938).
+      final bacteriaResults = rankRepo.fuzzySearch('Bacteria');
+      expect(bacteriaResults.map((r) => r.taxId).toList(), [2, 186938]);
+
+      // 2) Homonym: genus (186938) must beat subgenus (32281).
+      final drosophilaResults = rankRepo.fuzzySearch('Drosophila');
+      expect(drosophilaResults.map((r) => r.taxId).toList(), [186938, 32281]);
+
+      // 3) All tied common-name matches sort strictly top-to-bottom by taxonomic rank,
+      //    with unranked clades/no-rank positioned right below their nearest ranked ancestor.
+      final sharedResults =
+          rankRepo.fuzzySearch('sharedlabel', hideSubspecies: false);
+      expect(sharedResults.map((r) => r.taxId).toList(), [
+        2759, // domain
+        33208, // kingdom
+        33213, // clade (under kingdom, depth 3)
+        33511, // clade (under kingdom, depth 4)
+        7711, // phylum
+        40674, // class
+        9443, // order
+        9604, // family
+        186938, // genus
+        32281, // subgenus
+        9606, // species
+        9608, // no rank (under species)
+        9607, // subspecies
+        9609, // strain
+      ]);
+
+      // 4) Higher fuzzy score still beats higher taxonomic rank.
+      final exactSpecies = rankRepo.fuzzySearch('ASpecies');
+      expect(exactSpecies.first.taxId, 9606);
+    });
+
+    test(
+        'prefix search orders longer higher-rank names (family/genus) ahead of shorter lower-rank names (species/common)',
+        () {
+      final prefixRepo = TaxonomyRepository.openInMemory();
+      addTearDown(prefixRepo.close);
+      TaxonomyRepository.populateFromLines(
+        db: prefixRepo.db,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          '1617304\t|\t1\t|\tfamily\t|\t\t|\t0\t|',
+          '1615607\t|\t1617304\t|\tgenus\t|\t\t|\t0\t|',
+          '561\t|\t1\t|\tgenus\t|\t\t|\t0\t|',
+          '2562891\t|\t561\t|\tspecies\t|\t\t|\t0\t|',
+          '562\t|\t561\t|\tspecies\t|\t\t|\t0\t|',
+          '282043\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+          '310954\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          '1617304\t|\tEscherbothriidae\t|\t\t|\tscientific name\t|',
+          '1615607\t|\tEscherbothrium\t|\t\t|\tscientific name\t|',
+          '561\t|\tEscherichia\t|\t\t|\tscientific name\t|',
+          '2562891\t|\tEscherichia alba\t|\t\t|\tscientific name\t|',
+          '562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+          '282043\t|\tPolyommatus escheri\t|\t\t|\tscientific name\t|',
+          "282043\t|\tEscher's blue\t|\t\t|\tgenbank common name\t|",
+          '310954\t|\tAphyosemion etsamense\t|\t\t|\tscientific name\t|',
+          "310954\t|\tEscherich's killi\t|\t\t|\tcommon name\t|",
+        ],
+      );
+
+      final escherResults = prefixRepo.fuzzySearch('escher');
+      expect(escherResults.map((r) => r.taxId).toList(), [
+        1617304, // Escherbothriidae (family)
+        1615607, // Escherbothrium (genus)
+        561, // Escherichia (genus)
+        2562891, // Escherichia alba (species)
+        562, // Escherichia coli (species)
+        282043, // Escher's blue (species, genbank common name)
+        310954, // Escherich's killi (species, common name)
+      ]);
+
+      // Exact full-name match ("Escherichia") still wins #1 ahead of prefix matches.
+      final exactGenus = prefixRepo.fuzzySearch('Escherichia');
+      expect(exactGenus.first.taxId, 561);
+    });
+
+    test(
+        'species-heavy genus does not truncate suprageneric order/family matches in prefix search',
+        () {
+      final heavyRepo = TaxonomyRepository.openInMemory();
+      addTearDown(heavyRepo.close);
+
+      final nodesLines = <String>[
+        '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+        '91347\t|\t1\t|\torder\t|\t\t|\t0\t|',
+        '543\t|\t91347\t|\tfamily\t|\t\t|\t0\t|',
+        '547\t|\t543\t|\tgenus\t|\t\t|\t0\t|',
+        '354276\t|\t547\t|\tspecies group\t|\t\t|\t0\t|',
+      ];
+      final namesLines = <String>[
+        '1\t|\troot\t|\t\t|\tscientific name\t|',
+        '91347\t|\tEnterobacterales\t|\t\t|\tscientific name\t|',
+        '543\t|\tEnterobacteriaceae\t|\t\t|\tscientific name\t|',
+        '547\t|\tEnterobacter\t|\t\t|\tscientific name\t|',
+        '354276\t|\tEnterobacter cloacae complex\t|\t\t|\tscientific name\t|',
+      ];
+      // Insert 400 "Enterobacter <species>" rows that sort alphabetically BEFORE
+      // "Enterobacterales" and "Enterobacteriaceae" (because ' ' < 'a' < 'i').
+      for (int i = 1000; i < 1400; i++) {
+        nodesLines.add('$i\t|\t547\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add(
+          '$i\t|\tEnterobacter species_$i\t|\t\t|\tscientific name\t|',
+        );
+      }
+
+      TaxonomyRepository.populateFromLines(
+        db: heavyRepo.db,
+        nodesLines: nodesLines,
+        namesLines: namesLines,
+      );
+
+      // Prefix "enterobact": Order -> Family -> Genus -> Species group!
+      final prefixRes = heavyRepo.fuzzySearch('enterobact');
+      expect(
+        prefixRes.take(4).map((r) => r.taxId).toList(),
+        [91347, 543, 547, 354276],
+      );
+
+      // Exact genus "enterobacter": Exact Genus #1, followed immediately by
+      // binomial Enterobacter species (exact match to genus Latin word), then
+      // Order -> Family -> Species group!
+      final exactGenusRes = heavyRepo.fuzzySearch('enterobacter');
+      expect(exactGenusRes.first.taxId, 547);
+      expect(exactGenusRes[1].rank, 'species');
+      expect(exactGenusRes[1].scientificName, startsWith('Enterobacter '));
+      final orderIdx = exactGenusRes.indexWhere((r) => r.taxId == 91347);
+      final familyIdx = exactGenusRes.indexWhere((r) => r.taxId == 543);
+      // With 400 Enterobacter species and limit 40, the top 40 are Genus + 39 species;
+      // verify with a smaller limit-fitting set below that order -> family follow species.
+      expect(orderIdx, -1);
+      expect(familyIdx, -1);
+    });
+
+    test(
+        'prioritizes exact taxon name and exact binomial species words (genus or epithet) ahead of partial prefixes',
+        () {
+      final binomRepo = TaxonomyRepository.openInMemory();
+      addTearDown(binomRepo.close);
+
+      final nodesLines = <String>[
+        '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+        '91347\t|\t1\t|\torder\t|\t\t|\t0\t|',
+        '543\t|\t91347\t|\tfamily\t|\t\t|\t0\t|',
+        '547\t|\t543\t|\tgenus\t|\t\t|\t0\t|',
+        '354276\t|\t547\t|\tspecies group\t|\t\t|\t0\t|',
+        '550\t|\t547\t|\tspecies\t|\t\t|\t0\t|',
+        '548\t|\t547\t|\tspecies\t|\t\t|\t0\t|',
+        '2000\t|\t1\t|\torder\t|\t\t|\t0\t|',
+        '562\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '7227\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '5478\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '2711\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+      ];
+      final namesLines = <String>[
+        '1\t|\troot\t|\t\t|\tscientific name\t|',
+        '91347\t|\tEnterobacterales\t|\t\t|\tscientific name\t|',
+        '543\t|\tEnterobacteriaceae\t|\t\t|\tscientific name\t|',
+        '547\t|\tEnterobacter\t|\t\t|\tscientific name\t|',
+        '354276\t|\tEnterobacter cloacae complex\t|\t\t|\tscientific name\t|',
+        '550\t|\tEnterobacter cloacae\t|\t\t|\tscientific name\t|',
+        '548\t|\tEnterobacter aerogenes\t|\t\t|\tscientific name\t|',
+        '2000\t|\tColiiformes\t|\t\t|\tscientific name\t|',
+        '562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+        '7227\t|\tDrosophila (Sophophora) melanogaster\t|\t\t|\tscientific name\t|',
+        '5478\t|\t[Candida] glabrata\t|\t\t|\tscientific name\t|',
+        '2711\t|\tCitrus x sinensis\t|\t\t|\tscientific name\t|',
+      ];
+      // Add 60 "Colias ..." prefix decoys so Stage 1A exceeds limit 40 on "coli".
+      for (int i = 3000; i < 3060; i++) {
+        nodesLines.add('$i\t|\t1\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add('$i\t|\tColias decoy_$i\t|\t\t|\tscientific name\t|');
+      }
+
+      TaxonomyRepository.populateFromLines(
+        db: binomRepo.db,
+        nodesLines: nodesLines,
+        namesLines: namesLines,
+      );
+
+      // "Enterobacter": exact genus -> binomial Enterobacter species -> order -> family -> species group.
+      final exactEnterobacter = binomRepo.fuzzySearch('Enterobacter');
+      expect(
+        exactEnterobacter.map((r) => r.taxId).toList(),
+        [547, 548, 550, 91347, 543, 354276],
+      );
+
+      // "Enterobact": NOT exact match to any taxon or species word -> order -> family -> genus -> species group -> species.
+      final partialEnterobact = binomRepo.fuzzySearch('Enterobact');
+      expect(
+        partialEnterobact.map((r) => r.taxId).toList(),
+        [91347, 543, 547, 354276, 548, 550],
+      );
+
+      // "coli" (2nd Latin word of Escherichia coli): Escherichia coli beats Coliiformes (order) despite 60 Colias prefix decoys!
+      final coliRes = binomRepo.fuzzySearch('coli');
+      expect(coliRes.first.taxId, 562);
+      expect(coliRes[1].taxId, 2000);
+
+      // Subgenus parens, brackets, and hybrid sign still resolve the two Latin words cleanly.
+      expect(binomRepo.fuzzySearch('melanogaster').first.taxId, 7227);
+      expect(binomRepo.fuzzySearch('glabrata').first.taxId, 5478);
+      expect(binomRepo.fuzzySearch('sinensis').first.taxId, 2711);
+    });
+
+    test(
+        'canonical genus typo outranks misspelled equivalent name prefix on species',
+        () {
+      final typoAliasRepo = TaxonomyRepository.openInMemory();
+      addTearDown(typoAliasRepo.close);
+      TaxonomyRepository.populateFromLines(
+        db: typoAliasRepo.db,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          '561\t|\t1\t|\tgenus\t|\t\t|\t0\t|',
+          '562\t|\t561\t|\tspecies\t|\t\t|\t0\t|',
+          '2930318\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          '561\t|\tEscherichia\t|\t\t|\tscientific name\t|',
+          '562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+          '2930318\t|\tEscherichia phage P818\t|\t\t|\tscientific name\t|',
+          '2930318\t|\tEschericha phage P818\t|\t\t|\tequivalent name\t|',
+        ],
+      );
+
+      // Query "eschericha" (1-letter typo of Escherichia): genus Escherichia
+      // must appear #1, NOT the misspelled equivalent name "Eschericha phage P818".
+      final typoRes = typoAliasRepo.fuzzySearch('eschericha');
+      expect(typoRes.first.taxId, 561);
+      expect(typoRes[1].taxId, 562);
+
+      // Exact query "Escherichia": genus #1, binomial species #2, 3-word phage #3.
+      final exactRes = typoAliasRepo.fuzzySearch('Escherichia');
+      expect(exactRes.map((r) => r.taxId).toList(), [561, 562, 2930318]);
+    });
   });
 
   group('NcbiSyncService tar.gz extraction', () {

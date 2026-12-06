@@ -1,0 +1,86 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+const MethodChannel kMacosPlatformChannel = MethodChannel(
+  'phylosurf/macos_platform',
+);
+
+class MacosPlatformBridge {
+  const MacosPlatformBridge._();
+
+  static const String channelName = 'phylosurf/macos_platform';
+  static const MethodChannel channel = kMacosPlatformChannel;
+
+  static bool get _isMacOS =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+
+  static Future<void> setWindowTitle(String title) async {
+    if (!_isMacOS) return;
+    try {
+      await channel.invokeMethod<void>('setWindowTitle', {'title': title});
+    } on MissingPluginException {
+      // No native handler registered (e.g. tests or non-macOS embedder).
+    } on PlatformException {
+      // Non-fatal window title update failure; ignore gracefully.
+    }
+  }
+
+  static Future<bool> revealInFinder(String path) async {
+    if (!_isMacOS || path.isEmpty) return false;
+    try {
+      final handled = await channel.invokeMethod<bool>('revealInFinder', {
+        'path': path,
+      });
+      return handled == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<void> closeWindow() async {
+    if (!_isMacOS) return;
+    try {
+      await channel.invokeMethod<void>('closeWindow');
+    } on MissingPluginException {
+      // No native handler registered (e.g. tests or non-macOS embedder).
+    } on PlatformException {
+      // Non-fatal close failure; ignore gracefully.
+    }
+  }
+
+  static Future<void> setPreventSleep(bool enabled) async {
+    if (!_isMacOS) return;
+    try {
+      await channel.invokeMethod<void>('setPreventSleep', {'enabled': enabled});
+    } on MissingPluginException {
+      // No native handler registered (e.g. tests or non-macOS embedder).
+    } on PlatformException {
+      // Non-fatal sleep assertion failure; ignore gracefully.
+    }
+  }
+
+  static Future<bool> shareText(String text, {Rect? anchorRect}) async {
+    if (!_isMacOS || text.trim().isEmpty) return false;
+    try {
+      final args = <String, Object>{'text': text};
+      if (anchorRect != null &&
+          anchorRect.left.isFinite &&
+          anchorRect.top.isFinite &&
+          anchorRect.width.isFinite &&
+          anchorRect.height.isFinite) {
+        args['x'] = anchorRect.left;
+        args['y'] = anchorRect.top;
+        args['width'] = anchorRect.width;
+        args['height'] = anchorRect.height;
+      }
+      final handled = await channel.invokeMethod<bool>('shareText', args);
+      return handled == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+}

@@ -67,6 +67,8 @@ class DatabaseStatus {
     this.etag,
     this.lastModified,
     this.updatedAt,
+    this.compactImport = false,
+    this.dbSizeBytes,
   });
 
   final bool exists;
@@ -76,6 +78,81 @@ class DatabaseStatus {
   final String? etag;
   final String? lastModified;
   final DateTime? updatedAt;
+  final bool compactImport;
+  final int? dbSizeBytes;
+}
+
+enum SyncOutcome { updated, upToDate, failed, alreadyRunning }
+
+class SyncResult {
+  const SyncResult({
+    required this.outcome,
+    this.message,
+    this.nodeCount,
+    this.nameCount,
+  });
+
+  final SyncOutcome outcome;
+  final String? message;
+  final int? nodeCount;
+  final int? nameCount;
+}
+
+class SavedTaxon {
+  const SavedTaxon({
+    required this.taxId,
+    required this.scientificName,
+    required this.rank,
+    this.commonName,
+  });
+
+  factory SavedTaxon.fromJson(Map<String, dynamic> json) {
+    final rawTaxId = json['taxId'];
+    final taxId = switch (rawTaxId) {
+      int v => v,
+      num v => v.toInt(),
+      String v => int.tryParse(v.trim()) ?? 0,
+      _ => 0,
+    };
+    final rawName = json['scientificName'];
+    final scientificName = rawName is String ? rawName : '';
+    final rawRank = json['rank'];
+    final rank = rawRank is String ? rawRank : 'no rank';
+    final rawCommon = json['commonName'];
+    final commonName =
+        rawCommon is String && rawCommon.isNotEmpty ? rawCommon : null;
+    return SavedTaxon(
+      taxId: taxId,
+      scientificName: scientificName,
+      rank: rank,
+      commonName: commonName,
+    );
+  }
+
+  final int taxId;
+  final String scientificName;
+  final String rank;
+  final String? commonName;
+
+  Map<String, Object?> toJson() => {
+    'taxId': taxId,
+    'scientificName': scientificName,
+    'rank': rank,
+    if (commonName != null && commonName!.isNotEmpty) 'commonName': commonName,
+  };
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is SavedTaxon &&
+            taxId == other.taxId &&
+            scientificName == other.scientificName &&
+            rank == other.rank &&
+            commonName == other.commonName;
+  }
+
+  @override
+  int get hashCode => Object.hash(taxId, scientificName, rank, commonName);
 }
 
 enum IngestStage {

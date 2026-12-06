@@ -243,6 +243,10 @@ void main() {
         'unclassified Bacteria',
       );
       expect(
+        formatScientificNameForAnglicizedTts('unidentified Bacteria'),
+        'unidentified Bacteria',
+      );
+      expect(
         formatScientificNameForAnglicizedTts('environmental samples'),
         'environmental samples',
       );

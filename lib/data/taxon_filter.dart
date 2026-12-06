@@ -79,3 +79,120 @@ String infraspecificRankSqlExclusionClause(String rankColExpr) {
   return 'AND LOWER($rankColExpr) NOT IN ($quoted)';
 }
 
+/// Canonical top-to-bottom NCBI Taxonomy rank hierarchy (lower value = higher
+/// up in the tree). Values are spaced by 10 so unranked (`clade` / `no rank`)
+/// taxa can be placed cleanly between their nearest ranked ancestor and the
+/// next rank down.
+const Map<String, int> kTaxonomicRankOrder = {
+  'root': 0,
+  'cellular root': 10,
+  'acellular root': 10,
+  'superkingdom': 20,
+  'domain': 20,
+  'realm': 20,
+  'subrealm': 30,
+  'kingdom': 40,
+  'subkingdom': 50,
+  'superphylum': 60,
+  'phylum': 70,
+  'subphylum': 80,
+  'infraphylum': 90,
+  'superclass': 100,
+  'class': 110,
+  'subclass': 120,
+  'infraclass': 130,
+  'cohort': 140,
+  'subcohort': 150,
+  'superorder': 160,
+  'order': 170,
+  'suborder': 180,
+  'infraorder': 190,
+  'parvorder': 200,
+  'superfamily': 210,
+  'family': 220,
+  'subfamily': 230,
+  'tribe': 240,
+  'subtribe': 250,
+  'genus': 260,
+  'subgenus': 270,
+  'section': 280,
+  'subsection': 290,
+  'series': 300,
+  'subseries': 310,
+  'species group': 320,
+  'species subgroup': 330,
+  'species': 340,
+  'forma specialis': 350,
+  'subspecies': 360,
+  'varietas': 370,
+  'subvariety': 380,
+  'forma': 390,
+  'subform': 400,
+  'serogroup': 410,
+  'serotype': 420,
+  'serovar': 420,
+  'biotype': 430,
+  'biovar': 430,
+  'chemovar': 430,
+  'pathogroup': 440,
+  'pathovar': 440,
+  'ecotype': 450,
+  'genotype': 450,
+  'morph': 450,
+  'breed': 460,
+  'cultivar': 460,
+  'strain': 470,
+  'isolate': 480,
+};
+
+/// Returns the canonical hierarchy position for an explicit NCBI [rank]
+/// (lower = higher in the tree), or `null` for unranked nodes (`no rank`,
+/// `clade`, or unknown strings).
+int? taxonomicRankOrder(String rank) {
+  return kTaxonomicRankOrder[rank.trim().toLowerCase()];
+}
+
+/// SQL `IN (...)` clause matching suprageneric ranks (above `genus`, plus
+/// `clade`) for ensuring higher-level clades are never cut off by species-heavy
+/// prefix scans.
+String supragenericRankSqlInclusionClause(String rankColExpr) {
+  const suprageneric = [
+    'cellular root',
+    'acellular root',
+    'superkingdom',
+    'domain',
+    'realm',
+    'subrealm',
+    'kingdom',
+    'subkingdom',
+    'superphylum',
+    'phylum',
+    'subphylum',
+    'infraphylum',
+    'superclass',
+    'class',
+    'subclass',
+    'infraclass',
+    'cohort',
+    'subcohort',
+    'superorder',
+    'order',
+    'suborder',
+    'infraorder',
+    'parvorder',
+    'superfamily',
+    'family',
+    'subfamily',
+    'tribe',
+    'subtribe',
+    'clade',
+  ];
+  final quoted = suprageneric.map((r) => "'$r'").join(', ');
+  return 'AND LOWER($rankColExpr) IN ($quoted)';
+}
+
+/// SQL `IN (...)` clause matching genus-level ranks (`genus`, `subgenus`).
+String genusRankSqlInclusionClause(String rankColExpr) {
+  return "AND LOWER($rankColExpr) IN ('genus', 'subgenus')";
+}
+

@@ -245,6 +245,7 @@ const Set<String> _skipWords = {
   'viruses',
   'unclassified',
   'uncultured',
+  'unidentified',
   'environmental',
   'sample',
   'samples',

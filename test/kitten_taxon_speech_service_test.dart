@@ -106,7 +106,7 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
   Future<SynthesizedAudio> synthesize({
     required List<int> phonemeCodepoints,
     int sid = kDefaultKittenSpeakerId,
-    double speed = 0.92,
+    double speed = kDefaultKittenSpeechSpeed,
   }) async {
     requests.add(
       _SynthesisRequest(
@@ -351,6 +351,8 @@ void main() {
         expect(synthesizer.requests, hasLength(1));
         expect(synthesizer.requests.single.sid, 3);
         expect(synthesizer.requests.single.sid, kDefaultKittenSpeakerId);
+        expect(synthesizer.requests.single.speed, closeTo(1.10, 1e-9));
+        expect(synthesizer.requests.single.speed, kDefaultKittenSpeechSpeed);
         expect(player.playedWavBytes, hasLength(1));
 
         player.onComplete!();

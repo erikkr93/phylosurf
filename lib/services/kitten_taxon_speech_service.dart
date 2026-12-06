@@ -98,7 +98,7 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
     TaxonSpeechService? fallbackService,
     List<int> Function(String)? phonemizer,
     this._speakerId = kDefaultKittenSpeakerId,
-    this._speed = 0.92,
+    this._speed = kDefaultKittenSpeechSpeed,
     this._maxCacheEntries = 32,
   }) : _modelManager = modelManager ?? KittenModelManager(),
        _synthesizer = synthesizer ?? KittenTtsWorker(),
@@ -111,7 +111,7 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
     _fallbackService.addListener(_handleFallbackChanged);
   }
 
-  final KittenModelManager _modelManager;
+  KittenModelManager _modelManager;
   final KittenSynthesizer _synthesizer;
   final WavAudioPlayer _audioPlayer;
   final TaxonSpeechService _fallbackService;
@@ -120,6 +120,42 @@ class KittenTaxonSpeechService extends TaxonSpeechService {
   final int _speakerId;
   final double _speed;
   final int _maxCacheEntries;
+
+  KittenModelSpec get modelSpec => _modelManager.spec;
+
+  Future<int?> getCachedModelSizeBytes() =>
+      _modelManager.getCachedModelSizeBytes();
+
+  Future<void> clearCachedModel() async {
+    await stop();
+    _wavCache.clear();
+    if (_synthesizer.isRunning) {
+      try {
+        await _synthesizer.close();
+      } catch (_) {}
+    }
+    await _modelManager.deleteCachedModel();
+    _safeNotifyListeners();
+  }
+
+  Future<void> switchModelSpec(KittenModelSpec spec) async {
+    if (_isDisposed || _modelManager.spec.id == spec.id) {
+      return;
+    }
+    await stop();
+    _wavCache.clear();
+    if (_synthesizer.isRunning) {
+      try {
+        await _synthesizer.close();
+      } catch (_) {}
+    }
+    final previous = _modelManager;
+    _modelManager = KittenModelManager(spec: spec);
+    try {
+      previous.dispose();
+    } catch (_) {}
+    _safeNotifyListeners();
+  }
 
   final LinkedHashMap<String, Uint8List> _wavCache =
       LinkedHashMap<String, Uint8List>();

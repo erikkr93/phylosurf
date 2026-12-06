@@ -110,24 +110,47 @@ class NcbiSyncService {
 
       final totalBytes = response.contentLength;
       var receivedBytes = 0;
+      final throttleWatch = Stopwatch()..start();
+      var emittedFirstChunk = false;
+      var lastEmittedBytes = -1;
+
+      void emitDownloadProgress() {
+        final mb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
+        final rawFraction = totalBytes != null && totalBytes > 0
+            ? (receivedBytes / totalBytes).clamp(0.0, 1.0)
+            : null;
+        final fraction = rawFraction != null ? rawFraction * 0.35 : null;
+        final totalMb = totalBytes != null && totalBytes > 0
+            ? ' / ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+            : ' MB';
+        onProgress(
+          IngestProgress(
+            stage: IngestStage.downloading,
+            message: 'Downloading new_taxdump.tar.gz ($mb$totalMb)...',
+            fraction: fraction,
+          ),
+        );
+        lastEmittedBytes = receivedBytes;
+        throttleWatch.reset();
+      }
+
       final sink = tarGzFile.openWrite();
       try {
         await for (final chunk in response.stream) {
           sink.add(chunk);
           receivedBytes += chunk.length;
-          final mb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
-          final fraction =
-              totalBytes != null && totalBytes > 0 ? receivedBytes / totalBytes : null;
-          final totalMb = totalBytes != null
-              ? '/ ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
-              : '';
-          onProgress(
-            IngestProgress(
-              stage: IngestStage.downloading,
-              message: 'Downloading new_taxdump.tar.gz ($mb $totalMb)...',
-              fraction: fraction,
-            ),
-          );
+          final isFinalChunk = totalBytes != null &&
+              totalBytes > 0 &&
+              receivedBytes >= totalBytes;
+          if (!emittedFirstChunk ||
+              isFinalChunk ||
+              throttleWatch.elapsedMilliseconds >= 100) {
+            emittedFirstChunk = true;
+            emitDownloadProgress();
+          }
+        }
+        if (receivedBytes > 0 && lastEmittedBytes != receivedBytes) {
+          emitDownloadProgress();
         }
       } finally {
         await sink.close();
@@ -248,6 +271,7 @@ Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
       const IngestProgress(
         stage: IngestStage.extracting,
         message: 'Extracting nodes.dmp & names.dmp...',
+        fraction: 0.38,
       ),
     );
 
@@ -275,7 +299,16 @@ Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
         namesFile: namesFile,
         compactImport: args.compactImport,
         metadata: args.metadata,
-        onProgress: (p) => args.sendPort.send(p),
+        onProgress: (progress) {
+          args.sendPort.send(
+            IngestProgress(
+              stage: progress.stage,
+              message: progress.message,
+              fraction:
+                  progress.fraction ?? _defaultStageFraction(progress.stage),
+            ),
+          );
+        },
       );
       args.sendPort.send({
         'type': 'done',
@@ -285,12 +318,25 @@ Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
     } finally {
       db.close();
     }
-  } catch (e, st) {
+  } catch (e) {
     args.sendPort.send({
       'type': 'error',
-      'error': '$e\n$st',
+      'error': '$e',
     });
   }
+}
+
+double? _defaultStageFraction(IngestStage stage) {
+  return switch (stage) {
+    IngestStage.checking => null,
+    IngestStage.downloading => 0.0,
+    IngestStage.extracting => 0.38,
+    IngestStage.parsingNodes => 0.50,
+    IngestStage.parsingNames => 0.68,
+    IngestStage.indexing => 0.84,
+    IngestStage.finalizing => 0.94,
+    IngestStage.done => 1.0,
+  };
 }
 
 /// Streams a `.tar.gz` archive and writes only files whose basename is in

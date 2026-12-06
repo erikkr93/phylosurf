@@ -403,14 +403,26 @@ class TaxonomyRepository {
     final map = <String, String>{
       for (final r in rows) r['key'] as String: r['value'] as String,
     };
+    final file = dbPath.isNotEmpty ? File(dbPath) : null;
+    final fileExists = file?.existsSync() ?? false;
+    int? dbSizeBytes;
+    if (file != null && fileExists) {
+      try {
+        dbSizeBytes = file.lengthSync();
+      } catch (_) {
+        dbSizeBytes = null;
+      }
+    }
     return DatabaseStatus(
-      exists: dbPath.isEmpty ? true : File(dbPath).existsSync(),
+      exists: dbPath.isEmpty ? true : fileExists,
       dbPath: dbPath,
       nodeCount: int.tryParse(map['node_count'] ?? '') ?? 0,
       nameCount: int.tryParse(map['name_count'] ?? '') ?? 0,
       etag: map['etag'],
       lastModified: map['last_modified'],
       updatedAt: DateTime.tryParse(map['updated_at'] ?? ''),
+      compactImport: map['compact_import'] == 'true',
+      dbSizeBytes: dbSizeBytes,
     );
   }
 
@@ -592,6 +604,7 @@ class TaxonomyRepository {
     // O(log N) index lookup instead of a 4M-row full table scan.
     final bounds = _prefixRangeBounds(q);
     if (bounds != null) {
+      const prefixLimit = 250;
       final prefixRows = db.select(
         '''
         SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
@@ -602,13 +615,141 @@ class TaxonomyRepository {
           $classClause
           $nonSpecificClause
           $subspeciesClause
-        LIMIT 120;
+        LIMIT $prefixLimit;
         ''',
         [bounds.lower, bounds.upper],
       );
       for (final r in prefixRows) {
         final id = r['id'] as int;
         candidates[id] = _CandidateRow.fromSql(r);
+      }
+
+      // In COLLATE NOCASE B-tree order, ASCII space (' ', 32) sorts before
+      // letters ('a'..'z', 97..122). When a genus has hundreds of "<Genus> <sp>"
+      // rows, the first LIMIT cap can fill entirely with species/strains before
+      // reaching suprageneric continuations like "<Genus>ales" or "<Genus>iaceae".
+      // 1) For single-word queries, jump directly to letter continuations
+      //    [q + 'a', q + '{') in O(log N), skipping all "<q> ..." rows, and
+      //    also fetch direct binomial species starting with "<q> " so strains
+      //    or complexes cannot crowd out species when hideSubspecies is off.
+      if (prefixRows.length >= prefixLimit && !q.contains(' ')) {
+        final lowerQ = q.toLowerCase();
+        final letterContRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names n
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE n.name_txt >= ? COLLATE NOCASE
+            AND n.name_txt < ? COLLATE NOCASE
+            $classClause
+            $nonSpecificClause
+            $subspeciesClause
+          LIMIT 120;
+          ''',
+          ['${lowerQ}a', '$lowerQ{'],
+        );
+        for (final r in letterContRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+
+        if (filter != NameFilter.common) {
+          final speciesGenusRows = db.select(
+            '''
+            SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+            FROM names n
+            JOIN nodes nd ON nd.tax_id = n.tax_id
+            WHERE n.name_txt >= ? COLLATE NOCASE
+              AND n.name_txt < ? COLLATE NOCASE
+              AND LOWER(nd.rank) = 'species'
+              AND n.name_class = 'scientific name'
+              $nonSpecificClause
+            LIMIT 80;
+            ''',
+            ['$lowerQ ', '$lowerQ!'],
+          );
+          for (final r in speciesGenusRows) {
+            final id = r['id'] as int;
+            candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+          }
+        }
+      }
+
+      // 2) For capped prefixes of 3+ chars (e.g. "enterobact" -> hundreds of
+      //    "Enterobacter <sp>" rows before "Enterobacterales"/"Enterobacteriaceae"),
+      //    also fetch suprageneric and genus-level prefix matches directly so
+      //    higher-ranked clades are never truncated out before scoring.
+      if (prefixRows.length >= prefixLimit && q.length >= 3) {
+        final supragenericClause = supragenericRankSqlInclusionClause('nd.rank');
+        final supragenericRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names n
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE n.name_txt >= ? COLLATE NOCASE
+            AND n.name_txt < ? COLLATE NOCASE
+            $supragenericClause
+            $classClause
+            $nonSpecificClause
+          LIMIT 80;
+          ''',
+          [bounds.lower, bounds.upper],
+        );
+        for (final r in supragenericRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+
+        final genusClause = genusRankSqlInclusionClause('nd.rank');
+        final genusRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names n
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE n.name_txt >= ? COLLATE NOCASE
+            AND n.name_txt < ? COLLATE NOCASE
+            $genusClause
+            $classClause
+            $nonSpecificClause
+          LIMIT 80;
+          ''',
+          [bounds.lower, bounds.upper],
+        );
+        for (final r in genusRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+      }
+    }
+
+    // Stage 1B-0: For single-word queries of 3+ chars, always check exact
+    // species-epithet matches (e.g. "coli" -> "Escherichia coli", "sapiens" ->
+    // "Homo sapiens") via FTS5 trigram even when prefix hits already filled
+    // `limit`, so exact matches to the second Latin word of a binomial species
+    // are prioritized ahead of partial-word prefixes.
+    if (q.length >= 3 && !q.contains(' ') && filter != NameFilter.common) {
+      final escaped = q.replaceAll('"', '""');
+      final lowerQ = q.toLowerCase();
+      final escapedLike =
+          lowerQ.replaceAll(r'\', r'\\').replaceAll('%', r'\%').replaceAll('_', r'\_');
+      final epithetRows = db.select(
+        '''
+        SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+        FROM names_fts f
+        JOIN names n ON n.id = f.rowid
+        JOIN nodes nd ON nd.tax_id = n.tax_id
+        WHERE names_fts MATCH ?
+          AND LOWER(nd.rank) = 'species'
+          AND n.name_class = 'scientific name'
+          AND LOWER(n.name_txt) LIKE ? ESCAPE '\\'
+          $nonSpecificClause
+        LIMIT 80;
+        ''',
+        ['" $escaped"', '% $escapedLike'],
+      );
+      for (final r in epithetRows) {
+        final id = r['id'] as int;
+        candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
       }
     }
 
@@ -678,6 +819,7 @@ class TaxonomyRepository {
         query: q,
         candidateName: c.nameTxt,
         nameClass: c.nameClass,
+        rank: c.rank,
       );
       final existing = bestByTaxId[c.taxId];
       if (existing == null || score > existing.score) {
@@ -692,11 +834,50 @@ class TaxonomyRepository {
       }
     }
 
+    final rankSortKeyCache = <int, (int rankOrder, int depth)>{};
+    (int, int) rankSortKey(SearchResult result) {
+      return rankSortKeyCache.putIfAbsent(result.taxId, () {
+        if (result.taxId == 1) return (0, 0);
+        final explicitOrder = taxonomicRankOrder(result.rank);
+        if (explicitOrder != null) {
+          return (explicitOrder, 0);
+        }
+        // For unranked nodes (`clade`, `no rank`, etc.), infer effective rank
+        // just below the nearest ranked ancestor and preserve lineage depth
+        // so shallower clades sort ahead of deeper nested clades.
+        final lineage = getLineage(result.taxId);
+        final depth = lineage.isEmpty ? 0 : lineage.length - 1;
+        for (int i = lineage.length - 2; i >= 0; i--) {
+          final ancestor = lineage[i];
+          if (ancestor.taxId == 1) {
+            return (5, depth);
+          }
+          final ancestorOrder = taxonomicRankOrder(ancestor.rank);
+          if (ancestorOrder != null) {
+            return (ancestorOrder + 5, depth);
+          }
+        }
+        return (999, depth);
+      });
+    }
+
     final sorted = bestByTaxId.values.toList()
       ..sort((a, b) {
-        final cmp = b.score.compareTo(a.score);
-        if (cmp != 0) return cmp;
-        return a.scientificName.compareTo(b.scientificName);
+        final scoreDiff = b.score - a.score;
+        if (scoreDiff.abs() > 1e-9) {
+          return scoreDiff > 0 ? 1 : -1;
+        }
+        final (aRank, aDepth) = rankSortKey(a);
+        final (bRank, bDepth) = rankSortKey(b);
+        final rankCmp = aRank.compareTo(bRank);
+        if (rankCmp != 0) return rankCmp;
+        final depthCmp = aDepth.compareTo(bDepth);
+        if (depthCmp != 0) return depthCmp;
+        final nameCmp = a.scientificName
+            .toLowerCase()
+            .compareTo(b.scientificName.toLowerCase());
+        if (nameCmp != 0) return nameCmp;
+        return a.taxId.compareTo(b.taxId);
       });
 
     if (sorted.length > limit) {
