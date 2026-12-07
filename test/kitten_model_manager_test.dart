@@ -490,4 +490,313 @@ void main() {
       expect(await manager.getReadyModelPaths(), isNotNull);
     },
   );
+
+  test(
+    'connectTimeout and chunkTimeout abort stalled HTTP downloads cleanly',
+    () async {
+      final neverConnectClient = _ControlledStreamClient(
+        onSend: (_) => Completer<http.StreamedResponse>().future,
+      );
+      final connectManager = KittenModelManager(
+        client: neverConnectClient,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+        connectTimeout: const Duration(milliseconds: 25),
+        chunkTimeout: const Duration(milliseconds: 25),
+      );
+      addTearDown(connectManager.dispose);
+
+      await expectLater(
+        connectManager.ensureModelReady(),
+        throwsA(isA<TimeoutException>()),
+      );
+
+      final streamController = StreamController<List<int>>();
+      addTearDown(streamController.close);
+      final stalledChunkClient = _ControlledStreamClient(
+        onSend: (request) async {
+          streamController.add(validArchiveBytes.sublist(0, 32));
+          return http.StreamedResponse(
+            streamController.stream,
+            200,
+            contentLength: validArchiveBytes.length,
+            request: request,
+          );
+        },
+      );
+      final chunkManager = KittenModelManager(
+        client: stalledChunkClient,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+        connectTimeout: const Duration(seconds: 2),
+        chunkTimeout: const Duration(milliseconds: 30),
+      );
+      addTearDown(chunkManager.dispose);
+
+      await expectLater(
+        chunkManager.ensureModelReady(),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(await chunkManager.getReadyModelPaths(), isNull);
+    },
+  );
+
+  test(
+    'truncated HTTP stream (receivedBytes < contentLength) throws HttpException',
+    () async {
+      final truncatedClient = _ControlledStreamClient(
+        onSend: (request) async {
+          final partial = validArchiveBytes.sublist(
+            0,
+            validArchiveBytes.length ~/ 2,
+          );
+          return http.StreamedResponse(
+            Stream<List<int>>.value(partial),
+            200,
+            contentLength: validArchiveBytes.length,
+            request: request,
+          );
+        },
+      );
+      final manager = KittenModelManager(
+        client: truncatedClient,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+      );
+      addTearDown(manager.dispose);
+
+      await expectLater(
+        manager.ensureModelReady(),
+        throwsA(
+          isA<HttpException>().having(
+            (e) => e.message,
+            'message',
+            contains('Incomplete model download'),
+          ),
+        ),
+      );
+      expect(await manager.getReadyModelPaths(), isNull);
+    },
+  );
+
+  test(
+    'deleteCachedModel mid-download cancels in-flight download, leaves no targetDir, and allows fresh retry',
+    () async {
+      final firstChunkDelivered = Completer<void>();
+      final streamController = StreamController<List<int>>();
+      addTearDown(streamController.close);
+
+      var attempt = 0;
+      final client = _ControlledStreamClient(
+        onSend: (request) async {
+          attempt++;
+          if (attempt == 1) {
+            return http.StreamedResponse(
+              streamController.stream,
+              200,
+              contentLength: validArchiveBytes.length,
+              request: request,
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.value(validArchiveBytes),
+            200,
+            contentLength: validArchiveBytes.length,
+            request: request,
+          );
+        },
+      );
+
+      final manager = KittenModelManager(
+        client: client,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+      );
+      addTearDown(manager.dispose);
+
+      final inFlight = manager.ensureModelReady(
+        onProgress: (p) {
+          if (p.stage == KittenModelStage.downloading &&
+              p.fraction != null &&
+              p.fraction! > 0 &&
+              !firstChunkDelivered.isCompleted) {
+            firstChunkDelivered.complete();
+          }
+        },
+      );
+      Object? cancelledError;
+      final handledInFlight = inFlight.catchError((Object e) {
+        cancelledError = e;
+        return const KittenModelPaths(
+          directory: '',
+          modelPath: '',
+          voicesPath: '',
+          tokensPath: '',
+        );
+      });
+
+      // Emit first chunk so download is actively writing to disk.
+      await Future<void>.delayed(Duration.zero);
+      streamController.add(validArchiveBytes.sublist(0, 64));
+      await firstChunkDelivered.future;
+
+      await manager.deleteCachedModel();
+      await handledInFlight;
+
+      expect(
+        cancelledError,
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('cancelled'),
+        ),
+      );
+      expect(await manager.getReadyModelPaths(), isNull);
+      expect(
+        Directory(
+          p.join(tempDir.path, 'tts_models', KittenModelManager.modelId),
+        ).existsSync(),
+        isFalse,
+      );
+
+      // Subsequent ensureModelReady starts fresh (attempt == 2) and succeeds.
+      final retryPaths = await manager.ensureModelReady();
+      expect(attempt, 2);
+      expect(File(retryPaths.modelPath).readAsBytesSync(), modelBytes);
+    },
+  );
+
+  test(
+    'replays _lastProgress to late-attaching listener and isolates listener exceptions',
+    () async {
+      final sendGate = Completer<void>();
+      final client = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: validArchiveBytes,
+        onSend: () => sendGate.future,
+      );
+      final manager = KittenModelManager(
+        client: client,
+        baseDirProvider: () async => tempDir,
+        downloadUri: testUri,
+      );
+      addTearDown(manager.dispose);
+
+      final future1 = manager.ensureModelReady(
+        onProgress: (_) {
+          throw StateError('Listener error must be caught');
+        },
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final replayed = <KittenModelProgress>[];
+      final future2 = manager.ensureModelReady(onProgress: replayed.add);
+      // Late listener immediately receives replayed progress before sendGate completes.
+      expect(replayed, isNotEmpty);
+
+      sendGate.complete();
+      final results = await Future.wait([future1, future2]);
+      expect(results[0].modelPath, results[1].modelPath);
+      expect(replayed.last.stage, KittenModelStage.ready);
+    },
+  );
+
+  test(
+    'skips macOS AppleDouble ._*.onnx and __MACOSX tar entries and rejects corrupt bzip2 cleanly',
+    () async {
+      const spec = KittenModelCatalog.nanoV08Int8;
+      final archive = Archive()
+        ..add(
+          ArchiveFile.bytes(
+            '${spec.id}/model.int8.onnx',
+            modelBytes,
+          ),
+        )
+        ..add(
+          ArchiveFile.bytes(
+            '${spec.id}/${KittenModelManager.voicesFileName}',
+            voicesBytes,
+          ),
+        )
+        ..add(
+          ArchiveFile.string(
+            '${spec.id}/${KittenModelManager.tokensFileName}',
+            tokensContent,
+          ),
+        )
+        // Trailing AppleDouble and __MACOSX junk entries that previously overwrote model.onnx!
+        ..add(
+          ArchiveFile.bytes(
+            '__MACOSX/${spec.id}/._model.int8.onnx',
+            const <int>[0, 5, 22, 7],
+          ),
+        )
+        ..add(
+          ArchiveFile.bytes(
+            '${spec.id}/._model.int8.onnx',
+            const <int>[0, 5, 22, 7, 99],
+          ),
+        )
+        ..add(
+          ArchiveFile.bytes(
+            '${spec.id}/.DS_Store',
+            const <int>[1, 2, 3, 4],
+          ),
+        );
+
+      final appleDoubleBz2 = BZip2Encoder().encodeBytes(
+        TarEncoder().encodeBytes(archive),
+      );
+      final okClient = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: appleDoubleBz2,
+      );
+      final okManager = KittenModelManager(
+        spec: spec,
+        client: okClient,
+        baseDirProvider: () async => tempDir,
+        cleanupObsoleteModels: false,
+      );
+      addTearDown(okManager.dispose);
+
+      final paths = await okManager.ensureModelReady();
+      expect(File(paths.modelPath).readAsBytesSync(), modelBytes);
+      expect(
+        File(p.join(paths.directory, '.DS_Store')).existsSync(),
+        isFalse,
+      );
+
+      // Corrupt bzip2 stream must throw and close all file handles cleanly.
+      final corruptBytes = Uint8List.fromList(<int>[
+        0x42, 0x5A, 0x68, 0x39, 0xFF, 0x00, 0x12, 0x34, 0x56, 0x78,
+      ]);
+      final corruptClient = _FakeArchiveClient(
+        statusCode: 200,
+        bodyBytes: corruptBytes,
+      );
+      final corruptManager = KittenModelManager(
+        spec: KittenModelCatalog.miniV08,
+        client: corruptClient,
+        baseDirProvider: () async => tempDir,
+        cleanupObsoleteModels: false,
+      );
+      addTearDown(corruptManager.dispose);
+
+      await expectLater(
+        corruptManager.ensureModelReady(),
+        throwsA(isA<Object>()),
+      );
+      expect(await corruptManager.getReadyModelPaths(), isNull);
+    },
+  );
+}
+
+class _ControlledStreamClient extends http.BaseClient {
+  _ControlledStreamClient({required this.onSend});
+
+  final Future<http.StreamedResponse> Function(http.BaseRequest request) onSend;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      onSend(request);
 }

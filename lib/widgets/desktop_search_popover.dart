@@ -63,12 +63,50 @@ class _DesktopSearchFieldWithPopoverState
   final ScrollController _resultsScrollController = ScrollController();
   int _highlightedIndex = 0;
   bool _suppressNextRowTap = false;
+  bool _openingContextMenu = false;
+  bool _isActive = true;
+  bool _pendingScrollReset = false;
+
+  late String _lastQuery;
+  late NameFilter _lastFilter;
+  late bool _lastHideNonSpecific;
+  late bool _lastHideSubspecies;
+  late bool _lastQueryIsEmpty;
 
   @override
   void initState() {
     super.initState();
+    _syncTrackedControllerFields();
     widget.searchFocusNode.addListener(_onFocusChanged);
     widget.controller.addListener(_onControllerChanged);
+  }
+
+  void _syncTrackedControllerFields() {
+    _lastQuery = widget.controller.query;
+    _lastFilter = widget.controller.filter;
+    _lastHideNonSpecific = widget.controller.hideNonSpecific;
+    _lastHideSubspecies = widget.controller.hideSubspecies;
+    _lastQueryIsEmpty = _lastQuery.isEmpty;
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _isActive = true;
+  }
+
+  @override
+  void deactivate() {
+    _isActive = false;
+    if (widget.portalController.isShowing) {
+      final portal = widget.portalController;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if ((!mounted || !_isActive) && portal.isShowing) {
+          portal.hide();
+        }
+      });
+    }
+    super.deactivate();
   }
 
   @override
@@ -80,6 +118,7 @@ class _DesktopSearchFieldWithPopoverState
     }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
+      _syncTrackedControllerFields();
       widget.controller.addListener(_onControllerChanged);
     }
   }
@@ -98,24 +137,87 @@ class _DesktopSearchFieldWithPopoverState
         widget.portalController.show();
       }
       if (mounted) setState(() {});
-    } else if (mounted) {
-      setState(() {});
+    } else {
+      final ignoreForContextMenu = _openingContextMenu;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_isActive) return;
+        final isRouteCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+        if (!widget.searchFocusNode.hasFocus &&
+            !ignoreForContextMenu &&
+            isRouteCurrent &&
+            widget.portalController.isShowing) {
+          widget.portalController.hide();
+        }
+      });
+      if (mounted) setState(() {});
     }
   }
 
   void _onControllerChanged() {
+    final currentQuery = widget.controller.query;
+    final currentFilter = widget.controller.filter;
+    final currentHideNonSpecific = widget.controller.hideNonSpecific;
+    final currentHideSubspecies = widget.controller.hideSubspecies;
+    final queryOrFilterChanged = currentQuery != _lastQuery ||
+        currentFilter != _lastFilter ||
+        currentHideNonSpecific != _lastHideNonSpecific ||
+        currentHideSubspecies != _lastHideSubspecies;
+
+    _lastQuery = currentQuery;
+    _lastFilter = currentFilter;
+    _lastHideNonSpecific = currentHideNonSpecific;
+    _lastHideSubspecies = currentHideSubspecies;
+
     final len = widget.controller.searchResults.length;
-    if (len == 0) {
+    if (queryOrFilterChanged) {
       _highlightedIndex = 0;
-    } else if (_highlightedIndex >= len) {
+      _pendingScrollReset = true;
+      if (_resultsScrollController.hasClients) {
+        _resultsScrollController.jumpTo(0);
+      }
+    } else if (len == 0 || _highlightedIndex >= len) {
       _highlightedIndex = 0;
     }
-    if (widget.controller.query.trim().isNotEmpty &&
+
+    if (_pendingScrollReset && !widget.controller.isSearching) {
+      _pendingScrollReset = false;
+      if (_resultsScrollController.hasClients &&
+          _resultsScrollController.offset != 0) {
+        _resultsScrollController.jumpTo(0);
+      }
+    }
+
+    var openedPopover = false;
+    if (currentQuery.trim().isNotEmpty &&
         widget.searchFocusNode.hasFocus &&
         !widget.portalController.isShowing) {
       widget.portalController.show();
+      openedPopover = true;
+    }
+
+    final queryIsEmpty = currentQuery.isEmpty;
+    final queryEmptyChanged = queryIsEmpty != _lastQueryIsEmpty;
+    _lastQueryIsEmpty = queryIsEmpty;
+
+    if (!widget.portalController.isShowing &&
+        !openedPopover &&
+        !queryEmptyChanged) {
+      return;
     }
     if (mounted) setState(() {});
+  }
+
+  void _triggerSecondaryTap(TaxonNode node, Offset globalPosition) {
+    _openingContextMenu = true;
+    widget.onSecondaryTapTaxon(context, node, globalPosition);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _openingContextMenu = false;
+    });
+  }
+
+  double _computeResultRowExtent(BuildContext targetContext) {
+    final scaled = MediaQuery.textScalerOf(targetContext).scale(58.0);
+    return scaled.clamp(58.0, 96.0);
   }
 
   void _activateHighlighted({bool keepPopoverOpen = false}) {
@@ -161,24 +263,26 @@ class _DesktopSearchFieldWithPopoverState
         return KeyEventResult.ignored;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        if (!widget.portalController.isShowing) {
+        final justOpened = !widget.portalController.isShowing;
+        if (justOpened) {
           widget.portalController.show();
         }
         setState(() {
           _highlightedIndex = (_highlightedIndex + 1) % results.length;
         });
-        _scrollHighlightedIntoView();
+        _scrollHighlightedIntoView(scheduleIfUnattached: justOpened);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowUp) {
-        if (!widget.portalController.isShowing) {
+        final justOpened = !widget.portalController.isShowing;
+        if (justOpened) {
           widget.portalController.show();
         }
         setState(() {
           _highlightedIndex =
               (_highlightedIndex - 1 + results.length) % results.length;
         });
-        _scrollHighlightedIntoView();
+        _scrollHighlightedIntoView(scheduleIfUnattached: justOpened);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.enter ||
@@ -192,12 +296,21 @@ class _DesktopSearchFieldWithPopoverState
     return KeyEventResult.ignored;
   }
 
-  void _scrollHighlightedIntoView() {
-    if (!_resultsScrollController.hasClients) return;
-    const approxRowHeight = 56.0;
+  void _scrollHighlightedIntoView({bool scheduleIfUnattached = false}) {
+    if (!_resultsScrollController.hasClients) {
+      if (scheduleIfUnattached) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _scrollHighlightedIntoView();
+          }
+        });
+      }
+      return;
+    }
+    final rowExtent = _computeResultRowExtent(context);
     final pos = _resultsScrollController.position;
-    final top = _highlightedIndex * approxRowHeight;
-    final bottom = top + approxRowHeight;
+    final top = _highlightedIndex * rowExtent;
+    final bottom = top + rowExtent;
     if (top < pos.pixels) {
       _resultsScrollController.jumpTo(top.clamp(0.0, pos.maxScrollExtent));
     } else if (bottom > pos.pixels + pos.viewportDimension) {
@@ -231,6 +344,7 @@ class _DesktopSearchFieldWithPopoverState
             constraints: const BoxConstraints(maxWidth: 440, minWidth: 240),
             child: TextField(
               key: const ValueKey('desktop_search_field'),
+              groupId: _tapRegionGroupId,
               controller: widget.searchController,
               focusNode: widget.searchFocusNode,
               onTap: () {
@@ -240,13 +354,17 @@ class _DesktopSearchFieldWithPopoverState
               },
               onChanged: (value) {
                 _highlightedIndex = 0;
+                _pendingScrollReset = true;
+                if (_resultsScrollController.hasClients) {
+                  _resultsScrollController.jumpTo(0);
+                }
                 widget.controller.setQuery(value);
                 if (!widget.portalController.isShowing) {
                   widget.portalController.show();
                 }
               },
               decoration: InputDecoration(
-                hintText: 'Search scientific or common name...',
+                hintText: 'Search scientific name, common name, or TaxID...',
                 prefixIcon: const Icon(Icons.search, size: 20),
                 suffixIcon: widget.controller.query.isNotEmpty
                     ? IconButton(
@@ -332,33 +450,36 @@ class _DesktopSearchFieldWithPopoverState
       top: top,
       child: TapRegion(
         groupId: _tapRegionGroupId,
-        child: Material(
-          key: const ValueKey('desktop_search_popover'),
-          elevation: 8,
-          color: theme.colorScheme.surfaceContainerLow,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(
-              color: theme.colorScheme.outlineVariant,
+        child: FocusScope(
+          canRequestFocus: false,
+          child: Material(
+            key: const ValueKey('desktop_search_popover'),
+            elevation: 8,
+            color: theme.colorScheme.surfaceContainerLow,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(
+                color: theme.colorScheme.outlineVariant,
+              ),
             ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: popoverWidth,
-              minWidth: math.min(400.0, popoverWidth),
-              maxHeight: maxHeight,
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: popoverWidth,
+                minWidth: math.min(400.0, popoverWidth),
+                maxHeight: maxHeight,
+              ),
+              child: hasQuery
+                  ? _buildResultsBody(overlayContext, theme)
+                  : _buildEmptyQuickJumpBody(theme),
             ),
-            child: hasQuery
-                ? _buildResultsBody(overlayContext, theme)
-                : _buildEmptyQuickJumpBody(overlayContext, theme),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildEmptyQuickJumpBody(BuildContext context, ThemeData theme) {
+  Widget _buildEmptyQuickJumpBody(ThemeData theme) {
     final bookmarks = widget.controller.bookmarks;
     final recents = widget.controller.recents;
 
@@ -378,7 +499,7 @@ class _DesktopSearchFieldWithPopoverState
             ),
             const SizedBox(height: 6),
             for (final saved in bookmarks.take(6))
-              _buildSavedRow(context, theme, saved, isBookmark: true),
+              _buildSavedRow(theme, saved, isBookmark: true),
             const SizedBox(height: 12),
           ],
           if (recents.isNotEmpty) ...[
@@ -402,7 +523,7 @@ class _DesktopSearchFieldWithPopoverState
               ],
             ),
             for (final saved in recents.take(6))
-              _buildSavedRow(context, theme, saved, isBookmark: false),
+              _buildSavedRow(theme, saved, isBookmark: false),
             const SizedBox(height: 12),
           ],
           Text(
@@ -441,7 +562,6 @@ class _DesktopSearchFieldWithPopoverState
   }
 
   Widget _buildSavedRow(
-    BuildContext context,
     ThemeData theme,
     SavedTaxon saved, {
     required bool isBookmark,
@@ -466,17 +586,14 @@ class _DesktopSearchFieldWithPopoverState
             (event.buttons & kPrimaryButton) != 0 &&
             HardwareKeyboard.instance.isControlPressed) {
           _suppressNextRowTap = true;
-          widget.onSecondaryTapTaxon(context, node, event.position);
+          _triggerSecondaryTap(node, event.position);
         } else {
           _suppressNextRowTap = false;
         }
       },
       child: GestureDetector(
-        onSecondaryTapDown: (details) => widget.onSecondaryTapTaxon(
-          context,
-          node,
-          details.globalPosition,
-        ),
+        onSecondaryTapDown: (details) =>
+            _triggerSecondaryTap(node, details.globalPosition),
         child: ListTile(
           dense: true,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
@@ -528,9 +645,17 @@ class _DesktopSearchFieldWithPopoverState
     );
   }
 
-  Widget _buildResultsBody(BuildContext context, ThemeData theme) {
+  Widget _buildResultsBody(BuildContext overlayContext, ThemeData theme) {
+    final persistentContext = context;
     final results = widget.controller.searchResults;
     final isMac = isMacOSPlatform;
+    final rowExtent = _computeResultRowExtent(overlayContext);
+    final dividerBorder = Border(
+      bottom: BorderSide(
+        color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+      ),
+    );
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -551,149 +676,158 @@ class _DesktopSearchFieldWithPopoverState
           )
         else
           Flexible(
-            child: Scrollbar(
-              controller: _resultsScrollController,
-              thumbVisibility: !isMac,
-              child: ScrollConfiguration(
-                behavior: ScrollConfiguration.of(context).copyWith(
-                  scrollbars: false,
-                ),
-                child: ListView.separated(
-                  controller: _resultsScrollController,
-                  shrinkWrap: true,
-                  itemCount: results.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final r = results[index];
-                    final isHighlighted = index == _highlightedIndex;
-                    final isMatchedScientific =
-                        r.matchedName == r.scientificName;
-                    final node = TaxonNode(
-                      taxId: r.taxId,
-                      parentTaxId: 1,
-                      rank: r.rank,
-                      scientificName: r.scientificName,
-                      childCount: 0,
-                    );
+            child: SizedBox(
+              height: results.length * rowExtent,
+              child: Scrollbar(
+                controller: _resultsScrollController,
+                thumbVisibility: !isMac,
+                child: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(overlayContext).copyWith(
+                    scrollbars: false,
+                  ),
+                  child: ListView.builder(
+                    controller: _resultsScrollController,
+                    itemExtent: rowExtent,
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(180),
+                    itemCount: results.length,
+                    itemBuilder: (itemContext, index) {
+                      final r = results[index];
+                      final isHighlighted = index == _highlightedIndex;
+                      final isLast = index == results.length - 1;
+                      final isMatchedScientific =
+                          r.matchedName == r.scientificName;
+                      final node = TaxonNode(
+                        taxId: r.taxId,
+                        parentTaxId: 1,
+                        rank: r.rank,
+                        scientificName: r.scientificName,
+                        childCount: 0,
+                      );
 
-                    return Listener(
-                      behavior: HitTestBehavior.translucent,
-                      onPointerDown: (event) {
-                        if (isMacOSPlatform &&
-                            (event.buttons & kPrimaryButton) != 0 &&
-                            HardwareKeyboard.instance.isControlPressed) {
-                          _suppressNextRowTap = true;
-                          widget.onSecondaryTapTaxon(
-                            context,
-                            node,
-                            event.position,
-                          );
-                        } else {
-                          _suppressNextRowTap = false;
-                        }
-                      },
-                      child: GestureDetector(
-                        onSecondaryTapDown: (details) =>
-                            widget.onSecondaryTapTaxon(
-                          context,
-                          node,
-                          details.globalPosition,
+                      Widget tile = ListTile(
+                        dense: true,
+                        tileColor: isHighlighted
+                            ? theme.colorScheme.primaryContainer
+                                .withValues(alpha: 0.45)
+                            : null,
+                        title: Text(
+                          r.matchedName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontStyle: isMatchedScientific &&
+                                    isItalicizedBiologicalRank(r.rank)
+                                ? FontStyle.italic
+                                : FontStyle.normal,
+                          ),
                         ),
-                        child: ListTile(
-                          dense: true,
-                          tileColor: isHighlighted
-                              ? theme.colorScheme.primaryContainer
-                                  .withValues(alpha: 0.45)
-                              : null,
-                          title: Text(
-                            r.matchedName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontStyle: isMatchedScientific &&
-                                      isItalicizedBiologicalRank(r.rank)
-                                  ? FontStyle.italic
-                                  : FontStyle.normal,
+                        subtitle: Text(
+                          [
+                            if (!isMatchedScientific) r.scientificName,
+                            r.rank,
+                            'TaxID: ${r.taxId}',
+                            if (!isMatchedScientific) r.nameClass,
+                          ].join(' • '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Search Google',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.travel_explore, size: 17),
+                              onPressed: () => widget.onSearchGoogle(
+                                persistentContext,
+                                r.scientificName,
+                              ),
                             ),
-                          ),
-                          subtitle: Text(
-                            [
-                              if (!isMatchedScientific) r.scientificName,
-                              r.rank,
-                              'TaxID: ${r.taxId}',
-                              if (!isMatchedScientific) r.nameClass,
-                            ].join(' • '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: 'Search Google',
+                            IconButton(
+                              tooltip: 'Ask Gemini',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.auto_awesome, size: 17),
+                              onPressed: () =>
+                                  widget.onAskGemini(persistentContext, node),
+                            ),
+                            IconButton(
+                              tooltip: 'NCBI Taxonomy',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.biotech_outlined,
+                                size: 17,
+                              ),
+                              onPressed: () => widget.onOpenNcbiTaxonomy(
+                                persistentContext,
+                                r.taxId,
+                              ),
+                            ),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
                                 visualDensity: VisualDensity.compact,
-                                icon:
-                                    const Icon(Icons.travel_explore, size: 17),
-                                onPressed: () => widget.onSearchGoogle(
-                                  context,
-                                  r.scientificName,
-                                ),
                               ),
-                              IconButton(
-                                tooltip: 'Ask Gemini',
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(Icons.auto_awesome, size: 17),
-                                onPressed: () =>
-                                    widget.onAskGemini(context, node),
+                              onPressed: () {
+                                widget.portalController.hide();
+                                widget.onRevealTaxon(
+                                  r.taxId,
+                                  keepPopoverOpen: false,
+                                );
+                              },
+                              icon: const Icon(
+                                Icons.account_tree_outlined,
+                                size: 15,
                               ),
-                              IconButton(
-                                tooltip: 'NCBI Taxonomy',
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(
-                                  Icons.biotech_outlined,
-                                  size: 17,
-                                ),
-                                onPressed: () =>
-                                    widget.onOpenNcbiTaxonomy(context, r.taxId),
-                              ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                onPressed: () {
-                                  widget.portalController.hide();
-                                  widget.onRevealTaxon(
-                                    r.taxId,
-                                    keepPopoverOpen: false,
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.account_tree_outlined,
-                                  size: 15,
-                                ),
-                                label: const Text('Reveal'),
-                              ),
-                            ],
-                          ),
-                          onTap: () {
-                            if (_suppressNextRowTap ||
-                                (isMacOSPlatform &&
-                                    HardwareKeyboard
-                                        .instance.isControlPressed)) {
-                              _suppressNextRowTap = false;
-                              return;
-                            }
-                            widget.portalController.hide();
-                            widget.onRevealTaxon(
-                              r.taxId,
-                              keepPopoverOpen: false,
-                            );
-                          },
+                              label: const Text('Reveal'),
+                            ),
+                          ],
                         ),
-                      ),
-                    );
-                  },
+                        onTap: () {
+                          if (_suppressNextRowTap ||
+                              (isMacOSPlatform &&
+                                  HardwareKeyboard
+                                      .instance.isControlPressed)) {
+                            _suppressNextRowTap = false;
+                            return;
+                          }
+                          widget.portalController.hide();
+                          widget.onRevealTaxon(
+                            r.taxId,
+                            keepPopoverOpen: false,
+                          );
+                        },
+                      );
+
+                      if (!isLast) {
+                        tile = DecoratedBox(
+                          position: DecorationPosition.foreground,
+                          decoration: BoxDecoration(border: dividerBorder),
+                          child: tile,
+                        );
+                      }
+
+                      return Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerDown: (event) {
+                          if (isMacOSPlatform &&
+                              (event.buttons & kPrimaryButton) != 0 &&
+                              HardwareKeyboard.instance.isControlPressed) {
+                            _suppressNextRowTap = true;
+                            _triggerSecondaryTap(node, event.position);
+                          } else {
+                            _suppressNextRowTap = false;
+                          }
+                        },
+                        child: GestureDetector(
+                          onSecondaryTapDown: (details) => _triggerSecondaryTap(
+                            node,
+                            details.globalPosition,
+                          ),
+                          child: tile,
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../data/models.dart';
 import '../services/taxon_speech_service.dart';
 import '../state/taxonomy_controller.dart';
+import '../utils/clipboard_helper.dart';
 import '../utils/external_links.dart';
 import '../utils/platform_shortcuts.dart';
 
@@ -267,6 +270,9 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
   bool _suppressNextTaxonTap = false;
   String _childFilterQuery = '';
   int? _lastTaxId;
+  List<TaxonNode>? _cachedAllChildren;
+  String _cachedFilterLower = '';
+  List<TaxonNode> _cachedFilteredChildren = const <TaxonNode>[];
 
   @override
   void dispose() {
@@ -282,22 +288,42 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
     _lineageExpanded = false;
     _childFilterQuery = '';
     _childFilterController.clear();
-    if (!widget.isSheet) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+    _cachedAllChildren = null;
+    _cachedFilterLower = '';
+    _cachedFilteredChildren = const <TaxonNode>[];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_lineageScrollController.hasClients &&
+          _lineageScrollController.offset != 0) {
+        _lineageScrollController.jumpTo(0);
+      }
+      if (!widget.isSheet) {
         final sc = widget.scrollController;
-        if (mounted && sc != null && sc.hasClients && sc.offset > 0) {
+        if (sc != null && sc.hasClients && sc.offset > 0) {
           sc.jumpTo(0);
         }
-      });
-    }
+      }
+    });
   }
 
   bool _isEditableTextFocused() {
     final primary = FocusManager.instance.primaryFocus;
     final ctx = primary?.context;
     if (ctx == null) return false;
-    if (ctx.widget is EditableText) return true;
-    return ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+    final focusedWidget = ctx.widget;
+    if (focusedWidget is EditableText) {
+      return !focusedWidget.readOnly;
+    }
+    final editableState = ctx.findAncestorStateOfType<EditableTextState>();
+    if (editableState != null) {
+      return !editableState.widget.readOnly;
+    }
+    final editableAncestor =
+        ctx.findAncestorWidgetOfExactType<EditableText>();
+    if (editableAncestor != null) {
+      return !editableAncestor.readOnly;
+    }
+    return false;
   }
 
   void _animateScrollTo(ScrollController sc, double target) {
@@ -405,12 +431,43 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
   }
 
   void _copyText(BuildContext context, String text, String feedback) {
-    Clipboard.setData(ClipboardData(text: text)).catchError((_) {});
-    HapticFeedback.selectionClick();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(feedback)));
+    unawaited(copyTextWithSnackBar(context, text, feedback, haptic: true));
+  }
+
+  List<TaxonNode> _getFilteredChildren(
+    List<TaxonNode> allChildren,
+    String filterLower,
+  ) {
+    if (filterLower.isEmpty) {
+      _cachedAllChildren = allChildren;
+      _cachedFilterLower = '';
+      _cachedFilteredChildren = allChildren;
+      return allChildren;
+    }
+    if (identical(allChildren, _cachedAllChildren) &&
+        filterLower == _cachedFilterLower) {
+      return _cachedFilteredChildren;
+    }
+    final filtered = allChildren
+        .where(
+          (c) =>
+              c.scientificName.toLowerCase().contains(filterLower) ||
+              c.rank.toLowerCase().contains(filterLower) ||
+              '${c.taxId}'.contains(filterLower),
+        )
+        .toList(growable: false);
+    _cachedAllChildren = allChildren;
+    _cachedFilterLower = filterLower;
+    _cachedFilteredChildren = filtered;
+    return filtered;
+  }
+
+  String _childSubtitle(TaxonNode child) {
+    final childCountLabel = _formatChildCount(child.childCount);
+    if (!widget.controller.canExpandNode(child) && child.childCount > 0) {
+      return 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel (hidden)';
+    }
+    return 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel';
   }
 
   void _nudgeLineage(double delta) {
@@ -464,16 +521,9 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
     }
 
     final filterLower = _childFilterQuery.trim().toLowerCase();
-    final filteredChildren = filterLower.isEmpty
-        ? allChildren
-        : allChildren
-            .where(
-              (c) =>
-                  c.scientificName.toLowerCase().contains(filterLower) ||
-                  c.rank.toLowerCase().contains(filterLower) ||
-                  '${c.taxId}'.contains(filterLower),
-            )
-            .toList(growable: false);
+    final filteredChildren = _getFilteredChildren(allChildren, filterLower);
+    final showChildrenSection =
+        allChildren.isNotEmpty || _childFilterQuery.isNotEmpty;
 
     Widget buildContent(BoxConstraints constraints) {
       final useTwoColumnGrid =
@@ -554,14 +604,15 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
                       ],
                     ] else
                       const SizedBox(height: 18),
-                    if (allChildren.isNotEmpty) ...[
+                    if (showChildrenSection) ...[
                       Text(
                         hiddenChildCount > 0
                             ? 'Direct Children (${allChildren.length} of ${selected.childCount}, $hiddenChildCount hidden)'
                             : 'Direct Children (${selected.childCount})',
                         style: theme.textTheme.titleMedium,
                       ),
-                      if (allChildren.length > _kChildFilterThreshold) ...[
+                      if (allChildren.length > _kChildFilterThreshold ||
+                          _childFilterQuery.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 420),
@@ -597,7 +648,7 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
               ),
             ),
           ),
-          if (allChildren.isNotEmpty)
+          if (showChildrenSection)
             if (filteredChildren.isEmpty)
               SliverPadding(
                 padding: EdgeInsets.symmetric(horizontal: horizontalPad),
@@ -646,15 +697,51 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
                   rightContentPad,
                   0,
                 ),
-                sliver: SliverList.separated(
+                sliver: SliverPrototypeExtentList.builder(
                   itemCount: filteredChildren.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  prototypeItem: _buildPrototypeChildRow(theme),
                   itemBuilder: (context, index) {
                     final child = filteredChildren[index];
                     final isItalic = isItalicizedBiologicalRank(child.rank);
                     final isFirst = index == 0;
                     final isLast = index == filteredChildren.length - 1;
-                    final childCountLabel = _formatChildCount(child.childCount);
+                    Widget tile = ListTile(
+                      dense: !widget.isCompact,
+                      title: Text(
+                        child.scientificName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontStyle:
+                              isItalic ? FontStyle.italic : FontStyle.normal,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      subtitle: Text(
+                        _childSubtitle(child),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right, size: 18),
+                      onTap: () {
+                        if (_consumeSuppressedTaxonTap()) return;
+                        widget.onSelectTaxon(child.taxId);
+                      },
+                    );
+                    if (!isLast) {
+                      tile = DecoratedBox(
+                        position: DecorationPosition.foreground,
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: theme.colorScheme.outlineVariant
+                                  .withValues(alpha: 0.6),
+                            ),
+                          ),
+                        ),
+                        child: tile,
+                      );
+                    }
                     return _wrapTaxonContextTarget(
                       context: context,
                       node: child,
@@ -668,33 +755,7 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
                               isLast ? const Radius.circular(12) : Radius.zero,
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child: ListTile(
-                          dense: !widget.isCompact,
-                          title: Text(
-                            child.scientificName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontStyle: isItalic
-                                  ? FontStyle.italic
-                                  : FontStyle.normal,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          subtitle: Text(
-                            !widget.controller.canExpandNode(child) &&
-                                    child.childCount > 0
-                                ? 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel (hidden)'
-                                : 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: const Icon(Icons.chevron_right, size: 18),
-                          onTap: () {
-                            if (_consumeSuppressedTaxonTap()) return;
-                            widget.onSelectTaxon(child.taxId);
-                          },
-                        ),
+                        child: tile,
                       ),
                     );
                   },
@@ -734,17 +795,34 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
     );
   }
 
+  Widget _buildPrototypeChildRow(ThemeData theme) {
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      child: ListTile(
+        dense: !widget.isCompact,
+        title: const Text(
+          'Prototype taxon',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontWeight: FontWeight.w500),
+        ),
+        subtitle: const Text(
+          'TaxID: 1 • species • 0 children',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: const Icon(Icons.chevron_right, size: 18),
+      ),
+    );
+  }
+
   Widget _buildChildCard(
     BuildContext context,
     ThemeData theme,
     TaxonNode child,
   ) {
     final isItalic = isItalicizedBiologicalRank(child.rank);
-    final childCountLabel = _formatChildCount(child.childCount);
-    final subtitleText =
-        !widget.controller.canExpandNode(child) && child.childCount > 0
-            ? 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel (hidden)'
-            : 'TaxID: ${child.taxId} • ${child.rank} • $childCountLabel';
+    final subtitleText = _childSubtitle(child);
 
     return _wrapTaxonContextTarget(
       context: context,

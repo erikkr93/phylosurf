@@ -19,6 +19,8 @@ class UserPreferences {
     this.treeAutoFollowHorizontal = true,
   });
 
+  static const UserPreferences defaults = UserPreferences();
+
   factory UserPreferences.fromJson(Map<String, dynamic> json) {
     List<SavedTaxon> parseTaxa(Object? raw) {
       if (raw is! List) return const [];
@@ -143,30 +145,54 @@ class UserPreferencesStore {
   final Future<Directory> Function() _baseDirProvider;
   final bool inMemory;
 
-  UserPreferences _memoryPrefs = const UserPreferences();
-  Future<void> _pendingWrite = Future<void>.value();
+  UserPreferences _memoryPrefs = UserPreferences.defaults;
+  UserPreferences? _queuedPrefs;
+  Future<void>? _activeDrain;
+
+  Future<void> flush() async {
+    if (inMemory) return;
+    while (_activeDrain != null) {
+      await _activeDrain;
+    }
+  }
 
   Future<UserPreferences> load() async {
     if (inMemory) {
       return _memoryPrefs;
     }
     try {
-      await _pendingWrite;
+      await flush();
       final file = await _resolveFile();
+      final primary = await _tryReadPrefsFile(file);
+      if (primary != null) {
+        return primary;
+      }
+      final fallback = await _tryReadPrefsFile(File('${file.path}.tmp'));
+      if (fallback != null) {
+        return fallback;
+      }
+      return UserPreferences.defaults;
+    } catch (_) {
+      return UserPreferences.defaults;
+    }
+  }
+
+  Future<UserPreferences?> _tryReadPrefsFile(File file) async {
+    try {
       if (!file.existsSync()) {
-        return const UserPreferences();
+        return null;
       }
       final raw = await file.readAsString();
       if (raw.trim().isEmpty) {
-        return const UserPreferences();
+        return null;
       }
       final decoded = jsonDecode(raw);
       if (decoded is! Map) {
-        return const UserPreferences();
+        return null;
       }
       return UserPreferences.fromJson(Map<String, dynamic>.from(decoded));
     } catch (_) {
-      return const UserPreferences();
+      return null;
     }
   }
 
@@ -186,9 +212,20 @@ class UserPreferencesStore {
       _memoryPrefs = snapshot;
       return Future<void>.value();
     }
-    final next = _pendingWrite.then((_) => _writeToDisk(snapshot));
-    _pendingWrite = next.catchError((_) {});
-    return next;
+    _queuedPrefs = snapshot;
+    return _activeDrain ??= _drainWrites();
+  }
+
+  Future<void> _drainWrites() async {
+    try {
+      while (_queuedPrefs != null) {
+        final snapshot = _queuedPrefs!;
+        _queuedPrefs = null;
+        await _writeToDisk(snapshot);
+      }
+    } finally {
+      _activeDrain = null;
+    }
   }
 
   Future<void> _writeToDisk(UserPreferences snapshot) async {

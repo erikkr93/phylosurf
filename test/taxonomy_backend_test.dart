@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -81,6 +83,76 @@ void main() {
       );
       expect(exact, greaterThan(typo));
       expect(typo, greaterThan(0.8));
+    });
+
+    test(
+        'P2-6 Tier 4 short-circuit matches full Damerau-Levenshtein across short and long strings',
+        () {
+      double referenceTier4Score(
+        String query,
+        String candidateName,
+        String nameClass,
+      ) {
+        final q = query.trim().toLowerCase();
+        final c = candidateName.trim().toLowerCase();
+        final boost = switch (nameClass) {
+          'scientific name' => 0.12,
+          'genbank common name' => 0.09,
+          'common name' => 0.07,
+          'blast name' => 0.05,
+          'synonym' => 0.02,
+          _ => 0.0,
+        };
+        final isPrimary = switch (nameClass) {
+          'scientific name' ||
+          'genbank common name' ||
+          'common name' ||
+          'blast name' ||
+          'acronym' ||
+          'genbank acronym' =>
+            true,
+          _ => false,
+        };
+        final words = c.split(RegExp(r'[\s\-_()/]+'));
+        final maxLen = math.max(q.length, c.length);
+        var sim = 1.0 - (damerauLevenshtein(q, c) / maxLen);
+        var bestWordSim = 0.0;
+        for (final w in words) {
+          if (w.isEmpty) continue;
+          final wSim =
+              1.0 - (damerauLevenshtein(q, w) / math.max(q.length, w.length));
+          if (wSim > bestWordSim) bestWordSim = wSim;
+        }
+        sim = math.max(sim, bestWordSim * 0.92);
+        return sim * (isPrimary ? 0.88 : 0.60) + boost;
+      }
+
+      const cases = <(String, String, String)>[
+        // Long multi-word candidate where word match triggers short-circuit:
+        (
+          'sapens',
+          'Homo sapiens subsp. neanderthalensis isolate Altai-1',
+          'scientific name',
+        ),
+        (
+          'eschericha',
+          'Candidatus Escherichia endosymbiont of Bemisia tabaci',
+          'scientific name',
+        ),
+        // Short strings where full-string DP executes:
+        ('homp', 'Homo', 'scientific name'),
+        ('frod', 'frog', 'common name'),
+        ('Bacillus subtils', 'Bacillus subtilis', 'scientific name'),
+        ('ctaus', 'Felis silvestris catus', 'synonym'),
+      ];
+
+      for (final (q, c, cls) in cases) {
+        expect(
+          scoreFuzzyMatch(query: q, candidateName: c, nameClass: cls),
+          closeTo(referenceTier4Score(q, c, cls), 1e-12),
+          reason: 'Mismatch on ($q, $c, $cls)',
+        );
+      }
     });
   });
 
@@ -561,6 +633,368 @@ void main() {
       final exactRes = typoAliasRepo.fuzzySearch('Escherichia');
       expect(exactRes.map((r) => r.taxId).toList(), [561, 562, 2930318]);
     });
+
+    test(
+        'P1-2 getStatus handles 0-byte and corrupted SQLite files without throwing or leaking locks',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('status_corrupt_');
+      try {
+        final emptyPath = p.join(tempDir.path, 'empty.db');
+        await File(emptyPath).writeAsBytes(const <int>[]);
+        final emptyRepo = TaxonomyRepository.openFile(emptyPath);
+        final emptyStatus = emptyRepo.getStatus();
+        expect(emptyStatus.exists, isFalse);
+        expect(emptyStatus.dbPath, emptyPath);
+        expect(emptyStatus.dbSizeBytes, 0);
+        emptyRepo.close();
+        File(emptyPath).deleteSync();
+
+        final garbagePath = p.join(tempDir.path, 'garbage.db');
+        final garbageBytes = utf8.encode('not a valid sqlite3 header at all!!');
+        await File(garbagePath).writeAsBytes(garbageBytes);
+        final garbageRepo = TaxonomyRepository.openFile(garbagePath);
+        final garbageStatus = garbageRepo.getStatus();
+        expect(garbageStatus.exists, isFalse);
+        expect(garbageStatus.dbPath, garbagePath);
+        expect(garbageStatus.dbSizeBytes, garbageBytes.length);
+        garbageRepo.close();
+        File(garbagePath).deleteSync();
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test(
+        'P1-5 guards ROLLBACK when autocommit is true and tolerates Latin-1 bytes in populateFromFiles',
+        () async {
+      final memRepo = TaxonomyRepository.openInMemory();
+      addTearDown(memRepo.close);
+
+      Iterable<String> autoAbortedNames() sync* {
+        yield '1\t|\troot\t|\t\t|\tscientific name\t|';
+        // Simulate SQLite auto-aborting the transaction (e.g. SQLITE_FULL).
+        memRepo.db.execute('ROLLBACK;');
+        expect(memRepo.db.autocommit, isTrue);
+        throw const FileSystemException('Simulated disk full');
+      }
+
+      expect(
+        () => TaxonomyRepository.populateFromLines(
+          db: memRepo.db,
+          nodesLines: const ['1\t|\t1\t|\tno rank\t|\t\t|\t8\t|'],
+          namesLines: autoAbortedNames(),
+        ),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Simulated disk full'),
+          ),
+        ),
+      );
+
+      final tempDir = await Directory.systemTemp.createTemp('latin1_ingest_');
+      try {
+        final nodesFile = File(p.join(tempDir.path, 'nodes.dmp'));
+        final namesFile = File(p.join(tempDir.path, 'names.dmp'));
+        await nodesFile.writeAsString('${_sampleNodesDmp.join('\n')}\n');
+
+        final rawNamesBytes = <int>[
+          ...utf8.encode('${_sampleNamesDmp.join('\n')}\n'),
+          ...utf8.encode('9606\t|\tHomo sapiens Linn'),
+          0xE9, // Raw ISO-8859-1 'é' byte that fails strict UTF-8 decoding
+          ...utf8.encode(', 1758\t|\t\t|\tauthority\t|\n'),
+        ];
+        await namesFile.writeAsBytes(rawNamesBytes);
+
+        final fileRepo = TaxonomyRepository.openInMemory();
+        addTearDown(fileRepo.close);
+        final counts = await TaxonomyRepository.populateFromFiles(
+          db: fileRepo.db,
+          nodesFile: nodesFile,
+          namesFile: namesFile,
+        );
+        expect(counts.nodeCount, _sampleNodesDmp.length);
+        expect(counts.nameCount, _sampleNamesDmp.length + 1);
+        final details = fileRepo.getTaxonDetails(9606);
+        expect(details, isNotNull);
+        expect(details!.node.scientificName, 'Homo sapiens');
+        expect(
+          details.names.any((n) => n.nameClass == 'authority'),
+          isTrue,
+        );
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test(
+        'P1-6 compactImport parent-delta pruning removes 5-level nested chain while preserving non-specific container with valid species',
+        () {
+      final compactRepo = TaxonomyRepository.openInMemory();
+      addTearDown(compactRepo.close);
+
+      final counts = TaxonomyRepository.populateFromLines(
+        db: compactRepo.db,
+        compactImport: true,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          // 5-level nested non-specific chain (all should be pruned across 5 passes):
+          '101\t|\t1\t|\tno rank\t|\t\t|\t0\t|',
+          '102\t|\t101\t|\tno rank\t|\t\t|\t0\t|',
+          '103\t|\t102\t|\tgenus\t|\t\t|\t0\t|',
+          '104\t|\t103\t|\tno rank\t|\t\t|\t0\t|',
+          '105\t|\t104\t|\tspecies\t|\t\t|\t0\t|',
+          // Non-specific container holding 1 valid species + 1 non-specific leaf:
+          '200\t|\t1\t|\tno rank\t|\t\t|\t0\t|',
+          '201\t|\t200\t|\tspecies\t|\t\t|\t0\t|',
+          '202\t|\t200\t|\tspecies\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          '101\t|\tunclassified Level1\t|\t\t|\tscientific name\t|',
+          '102\t|\tunclassified Level2\t|\t\t|\tscientific name\t|',
+          '103\t|\tCandidatus Level3\t|\t\t|\tscientific name\t|',
+          '104\t|\tFungi incertae sedis\t|\t\t|\tscientific name\t|',
+          '105\t|\tBacillus sp. L5\t|\t\t|\tscientific name\t|',
+          '200\t|\tunclassified Bacteria\t|\t\t|\tscientific name\t|',
+          '201\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+          '202\t|\tEscherichia sp. leaf\t|\t\t|\tscientific name\t|',
+        ],
+      );
+
+      expect(counts.nodeCount, 3);
+      expect(counts.nameCount, 3);
+      for (final prunedId in [101, 102, 103, 104, 105, 202]) {
+        expect(compactRepo.getNode(prunedId), isNull);
+      }
+      expect(compactRepo.getNode(1)!.childCount, 1);
+      expect(compactRepo.getNode(200)!.childCount, 1);
+      expect(compactRepo.getNode(201)!.childCount, 0);
+      expect(
+        compactRepo.fuzzySearch('Escherichia coli').first.taxId,
+        201,
+      );
+      expect(compactRepo.fuzzySearch('Bacillus'), isEmpty);
+    });
+
+    test('P2-1 supports direct numeric NCBI TaxID lookup with optional prefixes',
+        () {
+      final taxIdRepo = TaxonomyRepository.openInMemory();
+      addTearDown(taxIdRepo.close);
+      TaxonomyRepository.populateFromLines(
+        db: taxIdRepo.db,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          '2\t|\t1\t|\tsuperkingdom\t|\t\t|\t0\t|',
+          '562\t|\t2\t|\tspecies\t|\t\t|\t0\t|',
+          '9606\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+          '99999\t|\t2\t|\tspecies\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          '2\t|\tBacteria\t|\t\t|\tscientific name\t|',
+          '562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+          '9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|',
+          '9606\t|\thuman\t|\t\t|\tgenbank common name\t|',
+          '99999\t|\t9606 decoy taxon\t|\t\t|\tscientific name\t|',
+        ],
+      );
+
+      for (final query in ['9606', 'taxid:9606', 'NCBI: 9606', '#9606']) {
+        final res = taxIdRepo.fuzzySearch(query);
+        expect(res, isNotEmpty, reason: 'Expected match for $query');
+        expect(res.first.taxId, 9606);
+        expect(res.first.scientificName, 'Homo sapiens');
+        expect(res.first.score, 2.0);
+      }
+
+      final singleDigit = taxIdRepo.fuzzySearch('2');
+      expect(singleDigit, isNotEmpty);
+      expect(singleDigit.first.taxId, 2);
+      expect(singleDigit.first.scientificName, 'Bacteria');
+    });
+
+    test(
+        'P2-2 hideSubspecies excludes depth-2+ unranked substrains in Stage 1 SQL without truncating valid species',
+        () {
+      final depthRepo = TaxonomyRepository.openInMemory();
+      addTearDown(depthRepo.close);
+
+      final nodesLines = <String>[
+        '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+        '561\t|\t1\t|\tgenus\t|\t\t|\t0\t|',
+        '562\t|\t561\t|\tspecies\t|\t\t|\t0\t|',
+        '83333\t|\t562\t|\tno rank\t|\t\t|\t0\t|',
+      ];
+      final namesLines = <String>[
+        '1\t|\troot\t|\t\t|\tscientific name\t|',
+        '561\t|\tEscherichia\t|\t\t|\tscientific name\t|',
+        '562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|',
+        '83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|',
+      ];
+
+      // 260 depth-2 `no rank` substrains under E. coli K-12 that sort before
+      // "Escherichia cypripedii" and exceed Stage 1A's LIMIT 250 if not filtered in SQL.
+      for (int i = 0; i < 260; i++) {
+        final id = 10000 + i;
+        nodesLines.add('$id\t|\t83333\t|\tno rank\t|\t\t|\t0\t|');
+        namesLines.add(
+          '$id\t|\tEscherichia coli K-12 substr_$i\t|\t\t|\tscientific name\t|',
+        );
+      }
+      nodesLines.add('563\t|\t561\t|\tspecies\t|\t\t|\t0\t|');
+      namesLines.add(
+        '563\t|\tEscherichia cypripedii\t|\t\t|\tscientific name\t|',
+      );
+
+      TaxonomyRepository.populateFromLines(
+        db: depthRepo.db,
+        nodesLines: nodesLines,
+        namesLines: namesLines,
+      );
+
+      expect(depthRepo.getChildren(83333, hideSubspecies: true), isEmpty);
+
+      final results =
+          depthRepo.fuzzySearch('Escherichia c', hideSubspecies: true);
+      expect(results.take(2).map((r) => r.taxId).toList(), [562, 563]);
+      expect(
+        results.any((r) => r.taxId == 83333 || r.taxId >= 10000),
+        isFalse,
+      );
+    });
+
+    test(
+        'P2-3 handles 4-letter word typos and multi-word species typos with hundreds of genus decoys',
+        () {
+      final typoRepo = TaxonomyRepository.openInMemory();
+      addTearDown(typoRepo.close);
+
+      final nodesLines = <String>[
+        '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+        '9605\t|\t1\t|\tgenus\t|\t\t|\t0\t|',
+        '8404\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '1386\t|\t1\t|\tgenus\t|\t\t|\t0\t|',
+      ];
+      final namesLines = <String>[
+        '1\t|\troot\t|\t\t|\tscientific name\t|',
+        '9605\t|\tHomo\t|\t\t|\tscientific name\t|',
+        '8404\t|\tXenopus tropicalis\t|\t\t|\tscientific name\t|',
+        '8404\t|\tfrog\t|\t\t|\tcommon name\t|',
+        '1386\t|\tBacillus\t|\t\t|\tscientific name\t|',
+      ];
+      for (int id = 1000; id < 1350; id++) {
+        nodesLines.add('$id\t|\t1386\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add('$id\t|\tBacillus decoy_$id\t|\t\t|\tscientific name\t|');
+      }
+      nodesLines.add('50000\t|\t1386\t|\tspecies\t|\t\t|\t0\t|');
+      namesLines.add(
+        '50000\t|\tBacillus subtilis\t|\t\t|\tscientific name\t|',
+      );
+
+      TaxonomyRepository.populateFromLines(
+        db: typoRepo.db,
+        nodesLines: nodesLines,
+        namesLines: namesLines,
+      );
+
+      final hompRes = typoRepo.fuzzySearch('homp');
+      expect(hompRes, isNotEmpty);
+      expect(hompRes.first.taxId, 9605);
+
+      final frodRes = typoRepo.fuzzySearch('frod');
+      expect(frodRes, isNotEmpty);
+      expect(frodRes.first.taxId, 8404);
+
+      final subtilsRes = typoRepo.fuzzySearch('Bacillus subtils');
+      expect(subtilsRes, isNotEmpty);
+      expect(subtilsRes.first.taxId, 50000);
+    });
+
+    test(
+        'P2-4 retrieves bracketed genera ([Candida] glabrata) and multi-word primary common names (domestic cat, polar bear) past Stage 1A limit',
+        () {
+      final p24Repo = TaxonomyRepository.openInMemory();
+      addTearDown(p24Repo.close);
+
+      final nodesLines = <String>[
+        '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+        '5478\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '9685\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        '29073\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+      ];
+      final namesLines = <String>[
+        '1\t|\troot\t|\t\t|\tscientific name\t|',
+        '5478\t|\t[Candida] glabrata\t|\t\t|\tscientific name\t|',
+        '9685\t|\tFelis catus\t|\t\t|\tscientific name\t|',
+        '9685\t|\tdomestic cat\t|\t\t|\tgenbank common name\t|',
+        '29073\t|\tUrsus maritimus\t|\t\t|\tscientific name\t|',
+        '29073\t|\tpolar bear\t|\t\t|\tgenbank common name\t|',
+      ];
+      for (int i = 0; i < 50; i++) {
+        final cId = 2000 + i;
+        final catId = 3000 + i;
+        final bearId = 4000 + i;
+        nodesLines.add('$cId\t|\t1\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add('$cId\t|\tCandida decoy_$i\t|\t\t|\tscientific name\t|');
+        nodesLines.add('$catId\t|\t1\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add(
+          '$catId\t|\tCatocala decoy_$i\t|\t\t|\tscientific name\t|',
+        );
+        nodesLines.add('$bearId\t|\t1\t|\tspecies\t|\t\t|\t0\t|');
+        namesLines.add(
+          '$bearId\t|\tBearia decoy_$i\t|\t\t|\tscientific name\t|',
+        );
+      }
+
+      TaxonomyRepository.populateFromLines(
+        db: p24Repo.db,
+        nodesLines: nodesLines,
+        namesLines: namesLines,
+      );
+
+      final candidaRes = p24Repo.fuzzySearch('Candida');
+      expect(candidaRes.map((r) => r.taxId), contains(5478));
+
+      final catRes = p24Repo.fuzzySearch('cat');
+      expect(catRes.map((r) => r.taxId), contains(9685));
+      expect(catRes.first.taxId, 9685);
+
+      final bearRes = p24Repo.fuzzySearch('bear');
+      expect(bearRes.map((r) => r.taxId), contains(29073));
+      expect(bearRes.first.taxId, 29073);
+    });
+
+    test(
+        'P5-7 getPrimaryCommonName prefers genbank common name over common name',
+        () {
+      expect(repo.getPrimaryCommonName(9606), 'human');
+      expect(repo.getPrimaryCommonName(33208), 'animals');
+      expect(repo.getPrimaryCommonName(9604), isNull);
+      expect(repo.getPrimaryCommonName(999999), isNull);
+
+      final customRepo = TaxonomyRepository.openInMemory();
+      addTearDown(customRepo.close);
+      TaxonomyRepository.populateFromLines(
+        db: customRepo.db,
+        nodesLines: const [
+          '1\t|\t1\t|\tno rank\t|\t\t|\t8\t|',
+          '9685\t|\t1\t|\tspecies\t|\t\t|\t0\t|',
+        ],
+        namesLines: const [
+          '1\t|\troot\t|\t\t|\tscientific name\t|',
+          '9685\t|\tFelis catus\t|\t\t|\tscientific name\t|',
+          '9685\t|\thouse cat\t|\t\t|\tcommon name\t|',
+          '9685\t|\tdomestic cat\t|\t\t|\tgenbank common name\t|',
+        ],
+      );
+      expect(customRepo.getPrimaryCommonName(9685), 'domestic cat');
+    });
   });
 
   group('NcbiSyncService tar.gz extraction', () {
@@ -637,6 +1071,132 @@ void main() {
 
         await worker.close();
         // Verify SQLite file handle was released on Windows.
+        File(dbPath).deleteSync();
+      } finally {
+        await worker.close();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test(
+        'P2-5 start() immediately followed by close() completes without hanging and releases Windows file lock',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('search_worker_race_');
+      final dbPath = p.join(tempDir.path, 'taxonomy.db');
+      final worker = SearchWorker();
+      try {
+        final repo = TaxonomyRepository.openFile(dbPath);
+        TaxonomyRepository.populateFromLines(
+          db: repo.db,
+          nodesLines: _sampleNodesDmp,
+          namesLines: _sampleNamesDmp,
+        );
+        repo.close();
+
+        final startFuture = worker.start(dbPath);
+        await worker.close();
+        await startFuture;
+
+        expect(worker.isRunning, isFalse);
+        // Must succeed on Windows without PathAccessException (errno 32).
+        File(dbPath).deleteSync();
+
+        // Also test unawaited start() immediately cancelled by close():
+        final dbPath2 = p.join(tempDir.path, 'taxonomy2.db');
+        final repo2 = TaxonomyRepository.openFile(dbPath2);
+        TaxonomyRepository.populateFromLines(
+          db: repo2.db,
+          nodesLines: _sampleNodesDmp,
+          namesLines: _sampleNamesDmp,
+        );
+        repo2.close();
+
+        unawaited(worker.start(dbPath2));
+        await worker.close();
+        expect(worker.isRunning, isFalse);
+        File(dbPath2).deleteSync();
+      } finally {
+        await worker.close();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test(
+        'P2-5 start() on nonexistent or corrupted DB leaves isRunning false',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('search_worker_bad_');
+      final worker = SearchWorker();
+      try {
+        final missingPath = p.join(tempDir.path, 'does_not_exist.db');
+        await worker.start(missingPath);
+        expect(worker.isRunning, isFalse);
+
+        final corruptPath = p.join(tempDir.path, 'corrupt.db');
+        await File(corruptPath).writeAsBytes(utf8.encode('corrupt-bytes'));
+        await worker.start(corruptPath);
+        expect(worker.isRunning, isFalse);
+        File(corruptPath).deleteSync();
+      } finally {
+        await worker.close();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test(
+        'P2-5 coalesces 10 rapid unawaited search() calls and returns accurate final results',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('search_worker_coalesce_');
+      final dbPath = p.join(tempDir.path, 'taxonomy.db');
+      final worker = SearchWorker();
+      try {
+        final repo = TaxonomyRepository.openFile(dbPath);
+        TaxonomyRepository.populateFromLines(
+          db: repo.db,
+          nodesLines: _sampleNodesDmp,
+          namesLines: _sampleNamesDmp,
+        );
+        repo.close();
+
+        await worker.start(dbPath);
+        expect(worker.isRunning, isTrue);
+
+        const queries = <String>[
+          'H',
+          'Ho',
+          'Hom',
+          'Homo',
+          'Homo ',
+          'Homo s',
+          'Homo sa',
+          'Homo sap',
+          'Homo sapi',
+          'Homo sapiens',
+        ];
+        final futures = <Future<List<SearchResult>>>[
+          for (final q in queries)
+            worker.search(
+              query: q,
+              filter: NameFilter.all,
+              hideNonSpecific: true,
+              hideSubspecies: true,
+            ),
+        ];
+
+        final responses = await Future.wait(futures);
+        expect(responses.length, 10);
+        expect(responses.last, isNotEmpty);
+        expect(responses.last.first.taxId, 9606);
+
+        await worker.close();
         File(dbPath).deleteSync();
       } finally {
         await worker.close();

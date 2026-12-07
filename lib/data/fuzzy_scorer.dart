@@ -1,5 +1,10 @@
 import 'dart:math' as math;
 
+final RegExp _parenthesizedSubgenusPattern = RegExp(r'\([^)]*\)');
+final RegExp _squareBracketsPattern = RegExp(r'[\[\]]');
+final RegExp _whitespacePattern = RegExp(r'\s+');
+final RegExp _wordSplitPattern = RegExp(r'[\s\-_()/]+');
+
 /// Computes Optimal String Alignment (restricted Damerau-Levenshtein) distance.
 int damerauLevenshtein(String a, String b) {
   final m = a.length;
@@ -62,16 +67,19 @@ bool _isPrimaryNameClass(String nameClass) {
   };
 }
 
-bool _matchesSpeciesBinomialWord(String normalizedQuery, String normalizedCandidate) {
+bool _matchesSpeciesBinomialWord(
+  String normalizedQuery,
+  String normalizedCandidate,
+) {
   if (normalizedQuery.contains(' ')) return false;
   // Strip parenthesized subgenus (e.g. "drosophila (sophophora) melanogaster")
   // and square brackets (e.g. "[candida] glabrata").
   final cleaned = normalizedCandidate
-      .replaceAll(RegExp(r'\([^)]*\)'), ' ')
-      .replaceAll(RegExp(r'[\[\]]'), '')
+      .replaceAll(_parenthesizedSubgenusPattern, ' ')
+      .replaceAll(_squareBracketsPattern, '')
       .trim();
   final latinWords = <String>[];
-  for (final w in cleaned.split(RegExp(r'\s+'))) {
+  for (final w in cleaned.split(_whitespacePattern)) {
     if (w.isEmpty || w == 'x' || w == '×') continue;
     latinWords.add(w);
   }
@@ -79,12 +87,21 @@ bool _matchesSpeciesBinomialWord(String normalizedQuery, String normalizedCandid
   return latinWords[0] == normalizedQuery || latinWords[1] == normalizedQuery;
 }
 
+bool _matchesPrimaryCommonHeadNoun(
+  String normalizedQuery,
+  String normalizedCandidate,
+) {
+  final parts = normalizedCandidate.split(_whitespacePattern);
+  return parts.length >= 2 && parts.last == normalizedQuery;
+}
+
 /// Scores a candidate [candidateName] against [query]. Higher is better.
 ///
 /// Uses length-independent match tiers:
 /// 1. Exact full-name match (`1.60 + boost`)
 /// 2. Exact match to either of the two Latin words of a binomial `species`
-///    scientific name (`1.44 + boost`)
+///    scientific name (`1.44 + boost`) or head noun of a multi-word primary
+///    common name (`1.36 + boost`)
 /// 3. Primary-name prefix (`1.30 + boost`) — tied across suffix lengths so
 ///    taxonomic rank cleanly orders higher clades first (e.g., for "Enterobact":
 ///    order `Enterobacterales` -> family `Enterobacteriaceae` -> genus)
@@ -121,6 +138,16 @@ double scoreFuzzyMatch({
     return 1.44 + boost;
   }
 
+  // Tier 1C: Exact match to the trailing head noun of a multi-word primary
+  // common name (e.g. "cat" -> "domestic cat", "bear" -> "polar bear"),
+  // prioritized ahead of partial-word Latin prefix matches ("Catocala ...").
+  if ((nameClass == 'genbank common name' || nameClass == 'common name') &&
+      q.length >= 3 &&
+      !q.contains(' ') &&
+      _matchesPrimaryCommonHeadNoun(q, c)) {
+    return 1.36 + boost;
+  }
+
   // Tier 2: Exact prefix match. Primary names score 1.30 + boost; secondary
   // alias classes (e.g. `equivalent name` misspellings / `synonym`s) score
   // below close typos on canonical scientific names.
@@ -132,7 +159,7 @@ double scoreFuzzyMatch({
   }
 
   // Tier 3: Word-level and substring matches.
-  final words = c.split(RegExp(r'[\s\-_()/]+'));
+  final words = c.split(_wordSplitPattern);
   var exactWordMatch = false;
   var wordPrefixMatch = false;
   for (final w in words) {
@@ -157,10 +184,6 @@ double scoreFuzzyMatch({
 
   // Tier 4: Typo-tolerant Damerau-Levenshtein similarity (strictly below
   // substring matches of the same primary nameClass).
-  final maxLen = math.max(q.length, c.length);
-  final dist = damerauLevenshtein(q, c);
-  var sim = 1.0 - (dist / maxLen);
-
   var bestWordSim = 0.0;
   for (final w in words) {
     if (w.isEmpty) continue;
@@ -168,7 +191,16 @@ double scoreFuzzyMatch({
     final wSim = 1.0 - (wDist / math.max(q.length, w.length));
     if (wSim > bestWordSim) bestWordSim = wSim;
   }
-  sim = math.max(sim, bestWordSim * 0.92);
+
+  final maxLen = math.max(q.length, c.length);
+  final wordScaledSim = bestWordSim * 0.92;
+  final double sim;
+  if (maxLen > 0 && (math.min(q.length, c.length) / maxLen) <= wordScaledSim) {
+    sim = wordScaledSim;
+  } else {
+    final dist = damerauLevenshtein(q, c);
+    sim = math.max(1.0 - (dist / maxLen), wordScaledSim);
+  }
 
   return sim * (isPrimary ? 0.88 : 0.60) + boost;
 }

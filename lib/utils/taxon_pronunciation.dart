@@ -12,8 +12,10 @@ String formatScientificNameForAnglicizedTts(String scientificName) {
     return '';
   }
 
-  for (final rule in _abbreviationRules) {
-    cleaned = cleaned.replaceAll(rule.pattern, rule.replacement);
+  if (cleaned.contains('.')) {
+    for (final rule in _abbreviationRules) {
+      cleaned = cleaned.replaceAll(rule.pattern, rule.replacement);
+    }
   }
 
   cleaned = cleaned.replaceAll(_whitespacePattern, ' ').trim();
@@ -39,8 +41,12 @@ String _transformToken(String token) {
 }
 
 String _transformLatinateWord(String word) {
+  if (_hasInternalUppercase(word)) {
+    return word;
+  }
+
   final lower = word.toLowerCase();
-  if (_skipWords.contains(lower)) {
+  if (_skipWords.contains(lower) || _romanNumeralPattern.hasMatch(lower)) {
     return word;
   }
 
@@ -85,6 +91,16 @@ String _transformLatinateWord(String word) {
   return result;
 }
 
+bool _hasInternalUppercase(String word) {
+  for (var i = 1; i < word.length; i++) {
+    final codeUnit = word.codeUnitAt(i);
+    if (codeUnit >= 65 && codeUnit <= 90) {
+      return true;
+    }
+  }
+  return false;
+}
+
 class _RegexRule {
   const _RegexRule(this.pattern, this.replacement);
 
@@ -108,6 +124,9 @@ final RegExp _nonSpokenPunctuationPattern = RegExp(r'''[\[\]'"‘’“”]''');
 final RegExp _whitespacePattern = RegExp(r'\s+');
 final RegExp _wrappedAlphabeticTokenPattern =
     RegExp(r'^([({]*)([A-Za-z]+)([),;:}]*)$');
+final RegExp _romanNumeralPattern = RegExp(
+  r'^(?:i{1,3}|iv|vi{0,3}|ix|xi{0,3}|xiv|xvi{0,3}|xix|xx)$',
+);
 
 final RegExp _chDigraphPattern = RegExp(r'(?<!s)ch');
 final RegExp _eaeTrigraphPattern = RegExp(r'eae$');

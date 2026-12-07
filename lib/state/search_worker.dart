@@ -9,22 +9,69 @@ class SearchWorker {
   Isolate? _isolate;
   SendPort? _commandPort;
   ReceivePort? _responsePort;
+  ReceivePort? _errorPort;
+  ReceivePort? _exitPort;
+  Completer<void>? _exitCompleter;
+  Completer<SendPort?>? _readyCompleter;
+  Future<void>? _inFlightStart;
+  Future<void>? _inFlightClose;
   final Map<int, Completer<List<SearchResult>>> _pending = {};
   int _nextRequestId = 1;
+  int _generation = 0;
   bool _isClosing = false;
 
   bool get isRunning => _commandPort != null && !_isClosing;
 
   Future<void> start(String dbPath) async {
-    await close();
-    _isClosing = false;
+    final gen = ++_generation;
+    final pendingClose = _inFlightClose;
+    if (pendingClose != null) {
+      await pendingClose;
+    }
+    if (gen != _generation) {
+      return;
+    }
 
-    final readyCompleter = Completer<SendPort>();
+    _isClosing = false;
+    await _shutdownActiveResources();
+    if (gen != _generation || _isClosing) {
+      return;
+    }
+
+    final startFuture = _spawnForGeneration(dbPath, gen);
+    _inFlightStart = startFuture;
+    try {
+      await startFuture;
+    } finally {
+      if (identical(_inFlightStart, startFuture)) {
+        _inFlightStart = null;
+      }
+    }
+  }
+
+  Future<void> _spawnForGeneration(String dbPath, int gen) async {
+    final readyCompleter = Completer<SendPort?>();
+    _readyCompleter = readyCompleter;
+    final exitCompleter = Completer<void>();
     final responsePort = ReceivePort();
-    _responsePort = responsePort;
+    final errorPort = ReceivePort();
+    final exitPort = ReceivePort();
+
+    void closeLocalPorts() {
+      responsePort.close();
+      errorPort.close();
+      exitPort.close();
+    }
 
     responsePort.listen((message) {
       if (message is SendPort) {
+        if (gen != _generation || _isClosing) {
+          message.send(const <String, Object?>{'type': 'close'});
+          if (!readyCompleter.isCompleted) {
+            readyCompleter.complete(null);
+          }
+          return;
+        }
         if (!readyCompleter.isCompleted) {
           readyCompleter.complete(message);
         }
@@ -32,6 +79,12 @@ class SearchWorker {
       }
       if (message is Map) {
         final type = message['type'];
+        if (type == 'init_error') {
+          if (!readyCompleter.isCompleted) {
+            readyCompleter.complete(null);
+          }
+          return;
+        }
         if (type == 'closed') {
           responsePort.close();
           return;
@@ -62,11 +115,107 @@ class SearchWorker {
       }
     });
 
-    _isolate = await Isolate.spawn<_WorkerInit>(
-      _searchWorkerMain,
-      _WorkerInit(dbPath: dbPath, replyPort: responsePort.sendPort),
-    );
-    _commandPort = await readyCompleter.future;
+    errorPort.listen((dynamic errData) {
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.complete(null);
+      }
+      if (gen == _generation) {
+        _commandPort = null;
+        if (!_isClosing && _pending.isNotEmpty) {
+          final desc = errData is List && errData.isNotEmpty
+              ? '${errData.first}'
+              : '$errData';
+          final pendingList = _pending.values.toList();
+          _pending.clear();
+          for (final c in pendingList) {
+            if (!c.isCompleted) {
+              c.completeError(StateError('Search worker crashed: $desc'));
+            }
+          }
+        }
+      }
+    });
+
+    exitPort.listen((_) {
+      if (!exitCompleter.isCompleted) {
+        exitCompleter.complete();
+      }
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.complete(null);
+      }
+      closeLocalPorts();
+      if (gen == _generation) {
+        _commandPort = null;
+        _isolate = null;
+        _responsePort = null;
+        _errorPort = null;
+        _exitPort = null;
+        _exitCompleter = null;
+        if (identical(_readyCompleter, readyCompleter)) {
+          _readyCompleter = null;
+        }
+        if (!_isClosing && _pending.isNotEmpty) {
+          final pendingList = _pending.values.toList();
+          _pending.clear();
+          for (final c in pendingList) {
+            if (!c.isCompleted) {
+              c.completeError(StateError('Search worker exited unexpectedly'));
+            }
+          }
+        }
+      }
+    });
+
+    Isolate spawned;
+    try {
+      spawned = await Isolate.spawn<_WorkerInit>(
+        _searchWorkerMain,
+        _WorkerInit(dbPath: dbPath, replyPort: responsePort.sendPort),
+        onError: errorPort.sendPort,
+        onExit: exitPort.sendPort,
+      );
+    } catch (_) {
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.complete(null);
+      }
+      if (identical(_readyCompleter, readyCompleter)) {
+        _readyCompleter = null;
+      }
+      closeLocalPorts();
+      return;
+    }
+
+    final port = await readyCompleter.future;
+    if (identical(_readyCompleter, readyCompleter)) {
+      _readyCompleter = null;
+    }
+
+    if (port == null || gen != _generation || _isClosing) {
+      if (port != null) {
+        await _sendCloseWithAck(port);
+      }
+      await exitCompleter.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {
+          spawned.kill(priority: Isolate.immediate);
+        },
+      );
+      if (!exitCompleter.isCompleted) {
+        await exitCompleter.future.timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () {},
+        );
+      }
+      closeLocalPorts();
+      return;
+    }
+
+    _isolate = spawned;
+    _commandPort = port;
+    _responsePort = responsePort;
+    _errorPort = errorPort;
+    _exitPort = exitPort;
+    _exitCompleter = exitCompleter;
   }
 
   Future<List<SearchResult>> search({
@@ -84,7 +233,7 @@ class SearchWorker {
     final completer = Completer<List<SearchResult>>();
     _pending[id] = completer;
 
-    port.send({
+    port.send(<String, Object?>{
       'type': 'search',
       'id': id,
       'query': query,
@@ -96,33 +245,91 @@ class SearchWorker {
     return completer.future;
   }
 
-  Future<void> close() async {
+  Future<void> close() {
     _isClosing = true;
+    _generation++;
+    final ready = _readyCompleter;
+    _readyCompleter = null;
+    if (ready != null && !ready.isCompleted) {
+      ready.complete(null);
+    }
+    final existing = _inFlightClose;
+    if (existing != null) {
+      return existing;
+    }
+    late final Future<void> closeFuture;
+    closeFuture = _shutdownActiveResources().whenComplete(() {
+      if (identical(_inFlightClose, closeFuture)) {
+        _inFlightClose = null;
+      }
+    });
+    _inFlightClose = closeFuture;
+    return closeFuture;
+  }
+
+  Future<void> _sendCloseWithAck(SendPort port) async {
+    final done = Completer<void>();
+    final ackPort = ReceivePort();
+    ackPort.listen((_) {
+      if (!done.isCompleted) done.complete();
+      ackPort.close();
+    });
+    port.send(<String, Object?>{'type': 'close', 'ack': ackPort.sendPort});
+    await done.future.timeout(
+      const Duration(seconds: 2),
+      onTimeout: ackPort.close,
+    );
+  }
+
+  Future<void> _shutdownActiveResources() async {
     for (final c in _pending.values) {
       if (!c.isCompleted) c.complete(const []);
     }
     _pending.clear();
 
-    final port = _commandPort;
-    _commandPort = null;
-    if (port != null) {
-      final done = Completer<void>();
-      final ackPort = ReceivePort();
-      ackPort.listen((_) {
-        if (!done.isCompleted) done.complete();
-        ackPort.close();
-      });
-      port.send({'type': 'close', 'ack': ackPort.sendPort});
-      await done.future.timeout(
-        const Duration(seconds: 2),
-        onTimeout: () => ackPort.close(),
-      );
+    final ready = _readyCompleter;
+    _readyCompleter = null;
+    if (ready != null && !ready.isCompleted) {
+      ready.complete(null);
     }
 
-    _responsePort?.close();
-    _responsePort = null;
-    _isolate?.kill(priority: Isolate.immediate);
+    final priorStart = _inFlightStart;
+    if (priorStart != null) {
+      try {
+        await priorStart;
+      } catch (_) {}
+    }
+
+    final port = _commandPort;
+    _commandPort = null;
+    final isolate = _isolate;
     _isolate = null;
+    final exitCompleter = _exitCompleter;
+    _exitCompleter = null;
+    final responsePort = _responsePort;
+    _responsePort = null;
+    final errorPort = _errorPort;
+    _errorPort = null;
+    final exitPort = _exitPort;
+    _exitPort = null;
+
+    if (port != null) {
+      await _sendCloseWithAck(port);
+    }
+    if (exitCompleter != null && !exitCompleter.isCompleted) {
+      await exitCompleter.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {
+          isolate?.kill(priority: Isolate.immediate);
+        },
+      );
+    } else {
+      isolate?.kill(priority: Isolate.immediate);
+    }
+
+    responsePort?.close();
+    errorPort?.close();
+    exitPort?.close();
   }
 }
 
@@ -134,12 +341,80 @@ class _WorkerInit {
 }
 
 void _searchWorkerMain(_WorkerInit init) {
-  final commandPort = ReceivePort();
   TaxonomyRepository? repo;
   try {
     repo = TaxonomyRepository.openReadOnly(init.dbPath);
-  } catch (_) {
-    repo = null;
+    if (!repo.getStatus().exists) {
+      repo.close();
+      init.replyPort.send(<String, Object?>{
+        'type': 'init_error',
+        'error': 'Database is missing or invalid: ${init.dbPath}',
+      });
+      return;
+    }
+  } catch (e) {
+    try {
+      repo?.close();
+    } catch (_) {}
+    init.replyPort.send(<String, Object?>{
+      'type': 'init_error',
+      'error': '$e',
+    });
+    return;
+  }
+
+  final commandPort = ReceivePort();
+  Map<String, Object?>? pendingSearch;
+  var drainScheduled = false;
+  var isClosed = false;
+
+  void drainPendingSearch() {
+    drainScheduled = false;
+    final msg = pendingSearch;
+    pendingSearch = null;
+    if (isClosed || msg == null) return;
+
+    final id = msg['id'] as int;
+    try {
+      final r = repo;
+      if (r == null) {
+        init.replyPort.send(<String, Object?>{
+          'type': 'result',
+          'id': id,
+          'results': const <List<Object?>>[],
+        });
+        return;
+      }
+      final results = r.fuzzySearch(
+        msg['query'] as String,
+        filter: NameFilter.values[msg['filter'] as int],
+        hideNonSpecific: msg['hideNonSpecific'] as bool,
+        hideSubspecies: msg['hideSubspecies'] as bool,
+        limit: msg['limit'] as int,
+      );
+      init.replyPort.send(<String, Object?>{
+        'type': 'result',
+        'id': id,
+        'results': results
+            .map(
+              (x) => <Object?>[
+                x.taxId,
+                x.matchedName,
+                x.nameClass,
+                x.scientificName,
+                x.rank,
+                x.score,
+              ],
+            )
+            .toList(),
+      });
+    } catch (e) {
+      init.replyPort.send(<String, Object?>{
+        'type': 'error',
+        'id': id,
+        'error': '$e',
+      });
+    }
   }
 
   init.replyPort.send(commandPort.sendPort);
@@ -149,52 +424,39 @@ void _searchWorkerMain(_WorkerInit init) {
     final type = message['type'];
 
     if (type == 'close') {
+      isClosed = true;
+      final superseded = pendingSearch;
+      pendingSearch = null;
+      if (superseded != null) {
+        init.replyPort.send(<String, Object?>{
+          'type': 'result',
+          'id': superseded['id'] as int,
+          'results': const <List<Object?>>[],
+        });
+      }
       repo?.close();
       repo = null;
       commandPort.close();
       final ack = message['ack'] as SendPort?;
       ack?.send(true);
-      init.replyPort.send({'type': 'closed'});
+      init.replyPort.send(const <String, Object?>{'type': 'closed'});
       return;
     }
 
     if (type == 'search') {
-      final id = message['id'] as int;
-      try {
-        final r = repo;
-        if (r == null) {
-          init.replyPort.send({'type': 'result', 'id': id, 'results': const []});
-          return;
-        }
-        final results = r.fuzzySearch(
-          message['query'] as String,
-          filter: NameFilter.values[message['filter'] as int],
-          hideNonSpecific: message['hideNonSpecific'] as bool,
-          hideSubspecies: message['hideSubspecies'] as bool,
-          limit: message['limit'] as int,
-        );
-        init.replyPort.send({
+      if (isClosed) return;
+      final superseded = pendingSearch;
+      if (superseded != null) {
+        init.replyPort.send(<String, Object?>{
           'type': 'result',
-          'id': id,
-          'results': results
-              .map(
-                (x) => <Object?>[
-                  x.taxId,
-                  x.matchedName,
-                  x.nameClass,
-                  x.scientificName,
-                  x.rank,
-                  x.score,
-                ],
-              )
-              .toList(),
+          'id': superseded['id'] as int,
+          'results': const <List<Object?>>[],
         });
-      } catch (e) {
-        init.replyPort.send({
-          'type': 'error',
-          'id': id,
-          'error': '$e',
-        });
+      }
+      pendingSearch = Map<String, Object?>.from(message);
+      if (!drainScheduled) {
+        drainScheduled = true;
+        Timer.run(drainPendingSearch);
       }
     }
   });

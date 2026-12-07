@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa_onnx;
 
@@ -29,24 +32,41 @@ abstract class KittenSynthesizer {
     double speed = kDefaultKittenSpeechSpeed,
   });
 
+  void cancelPending() {}
+
   Future<void> close();
+}
+
+class _WorkerEpochState {
+  Future<void>? closeAckFuture;
 }
 
 /// Persistent background isolate that loads `sherpa_onnx` once and keeps
 /// KittenTTS warm across pronunciation requests.
 class KittenTtsWorker implements KittenSynthesizer {
+  KittenTtsWorker({
+    void Function(Map<String, Object?>)? workerEntryPoint,
+  }) : _workerEntryPoint = workerEntryPoint ?? _kittenWorkerMain;
+
+  final void Function(Map<String, Object?>) _workerEntryPoint;
+
   Isolate? _isolate;
   SendPort? _commandPort;
+  SendPort? _pendingCommandPort;
+  _WorkerEpochState? _epochState;
   ReceivePort? _responsePort;
   ReceivePort? _errorPort;
   ReceivePort? _exitPort;
+  Completer<SendPort>? _readyCompleter;
   KittenModelPaths? _activePaths;
   KittenModelPaths? _startingPaths;
   Future<void>? _startFuture;
+  Future<void>? _closeFuture;
 
   final Map<int, Completer<SynthesizedAudio>> _pending = {};
   int _nextRequestId = 1;
   int _lifecycleEpoch = 0;
+  int _closeGeneration = 0;
   bool _isClosing = false;
 
   @override
@@ -67,25 +87,33 @@ class KittenTtsWorker implements KittenSynthesizer {
       return Future<void>.value();
     }
     final inFlight = _startFuture;
-    if (inFlight != null && _pathsEqual(_startingPaths, paths)) {
+    if (inFlight != null && !_isClosing && _pathsEqual(_startingPaths, paths)) {
       return inFlight;
     }
 
-    final future = _startInternal(paths, previousStart: inFlight);
+    final closeGenAtCall = _closeGeneration;
+    final future = _startInternal(
+      paths,
+      previousStart: inFlight,
+      closeGenAtCall: closeGenAtCall,
+    );
     _startingPaths = paths;
     _startFuture = future;
-    future.whenComplete(() {
-      if (identical(_startFuture, future)) {
-        _startFuture = null;
-        _startingPaths = null;
-      }
-    });
+    future
+        .whenComplete(() {
+          if (identical(_startFuture, future)) {
+            _startFuture = null;
+            _startingPaths = null;
+          }
+        })
+        .ignore();
     return future;
   }
 
   Future<void> _startInternal(
     KittenModelPaths paths, {
     Future<void>? previousStart,
+    required int closeGenAtCall,
   }) async {
     if (previousStart != null) {
       try {
@@ -95,11 +123,33 @@ class KittenTtsWorker implements KittenSynthesizer {
       }
     }
 
-    await close();
+    while (_closeFuture != null) {
+      try {
+        await _closeFuture;
+      } catch (_) {}
+    }
+
+    if (_closeGeneration != closeGenAtCall) {
+      throw StateError('KittenTTS worker closed during startup');
+    }
+
+    if (_isolate != null ||
+        _commandPort != null ||
+        _pendingCommandPort != null ||
+        _responsePort != null) {
+      await _enqueueShutdown();
+      if (_closeGeneration != closeGenAtCall) {
+        throw StateError('KittenTTS worker closed during startup');
+      }
+    }
+
     final epoch = ++_lifecycleEpoch;
+    final epochState = _WorkerEpochState();
+    _epochState = epochState;
     _isClosing = false;
 
-    final readyCompleter = Completer<SendPort>();
+    final readyCompleter = Completer<SendPort>()..future.ignore();
+    _readyCompleter = readyCompleter;
     final responsePort = ReceivePort();
     final errorPort = ReceivePort();
     final exitPort = ReceivePort();
@@ -112,6 +162,7 @@ class KittenTtsWorker implements KittenSynthesizer {
       if (epoch != _lifecycleEpoch) return;
 
       if (message is SendPort) {
+        _pendingCommandPort = message;
         if (!readyCompleter.isCompleted) {
           readyCompleter.complete(message);
         }
@@ -188,6 +239,7 @@ class KittenTtsWorker implements KittenSynthesizer {
       }
       if (!_isClosing) {
         _commandPort = null;
+        _pendingCommandPort = null;
         _activePaths = null;
         _failPending(error);
       }
@@ -195,19 +247,21 @@ class KittenTtsWorker implements KittenSynthesizer {
 
     Isolate? spawned;
     try {
-      spawned = await Isolate.spawn<_KittenWorkerInit>(
-        _kittenWorkerMain,
-        _KittenWorkerInit(
-          modelPath: paths.modelPath,
-          voicesPath: paths.voicesPath,
-          tokensPath: paths.tokensPath,
-          replyPort: responsePort.sendPort,
-        ),
+      spawned = await Isolate.spawn<Map<String, Object?>>(
+        _workerEntryPoint,
+        <String, Object?>{
+          'modelPath': paths.modelPath,
+          'voicesPath': paths.voicesPath,
+          'tokensPath': paths.tokensPath,
+          'replyPort': responsePort.sendPort,
+        },
         onError: errorPort.sendPort,
         onExit: exitPort.sendPort,
         debugName: 'KittenTtsWorker',
       );
-      if (_isClosing || epoch != _lifecycleEpoch) {
+      if (_isClosing ||
+          epoch != _lifecycleEpoch ||
+          _closeGeneration != closeGenAtCall) {
         spawned.kill(priority: Isolate.immediate);
         _disposePorts(
           responsePort: responsePort,
@@ -219,8 +273,18 @@ class KittenTtsWorker implements KittenSynthesizer {
       _isolate = spawned;
 
       final commandPort = await readyCompleter.future;
+      if (identical(_readyCompleter, readyCompleter)) {
+        _readyCompleter = null;
+      }
 
-      if (_isClosing || epoch != _lifecycleEpoch) {
+      if (_isClosing ||
+          epoch != _lifecycleEpoch ||
+          _closeGeneration != closeGenAtCall) {
+        final ackFuture = epochState.closeAckFuture ??= _sendCloseWithAck(
+          commandPort,
+          timeout: const Duration(milliseconds: 500),
+        );
+        await ackFuture;
         spawned.kill(priority: Isolate.immediate);
         _disposePorts(
           responsePort: responsePort,
@@ -230,13 +294,33 @@ class KittenTtsWorker implements KittenSynthesizer {
         throw StateError('KittenTTS worker closed during startup');
       }
 
+      _pendingCommandPort = null;
       _commandPort = commandPort;
       _activePaths = paths;
     } catch (_) {
+      if (identical(_readyCompleter, readyCompleter)) {
+        _readyCompleter = null;
+      }
+      final pendingAck = epochState.closeAckFuture;
+      if (pendingAck != null) {
+        try {
+          await pendingAck;
+        } catch (_) {}
+      }
       if (epoch == _lifecycleEpoch) {
         _commandPort = null;
+        _pendingCommandPort = null;
         _activePaths = null;
-        _cleanupResources();
+        _epochState = null;
+        _responsePort?.close();
+        _responsePort = null;
+        _errorPort?.close();
+        _errorPort = null;
+        _exitPort?.close();
+        _exitPort = null;
+        final currentIsolate = _isolate ?? spawned;
+        _isolate = null;
+        currentIsolate?.kill(priority: Isolate.immediate);
       } else {
         spawned?.kill(priority: Isolate.immediate);
         _disposePorts(
@@ -286,33 +370,111 @@ class KittenTtsWorker implements KittenSynthesizer {
   }
 
   @override
-  Future<void> close() async {
+  void cancelPending() {
+    final port = _commandPort;
+    if (port != null && !_isClosing) {
+      try {
+        port.send({'type': 'cancel_before', 'id': _nextRequestId});
+      } catch (_) {
+        // Best-effort worker queue cancellation.
+      }
+    }
+    _failPending(StateError('Synthesis cancelled'));
+  }
+
+  @override
+  Future<void> close() {
+    _closeGeneration++;
+    return _enqueueShutdown();
+  }
+
+  Future<void> _enqueueShutdown() {
     _isClosing = true;
     _lifecycleEpoch++;
     _activePaths = null;
-    _failPending(StateError('KittenTTS worker closed'));
 
-    final port = _commandPort;
-    _commandPort = null;
-    if (port != null) {
-      final done = Completer<void>();
-      final ackPort = ReceivePort();
-      ackPort.listen((_) {
-        if (!done.isCompleted) done.complete();
-        ackPort.close();
-      });
-      try {
-        port.send({'type': 'close', 'ack': ackPort.sendPort});
-        await done.future.timeout(
-          const Duration(seconds: 2),
-          onTimeout: () => ackPort.close(),
-        );
-      } catch (_) {
-        ackPort.close();
-      }
+    final ready = _readyCompleter;
+    _readyCompleter = null;
+    if (ready != null && !ready.isCompleted) {
+      ready.completeError(
+        StateError('KittenTTS worker closed during startup'),
+      );
     }
 
-    _cleanupResources();
+    _failPending(StateError('KittenTTS worker closed'));
+
+    final existing = _closeFuture;
+    if (existing != null) {
+      return existing;
+    }
+
+    late final Future<void> future;
+    future = _closeInternal().whenComplete(() {
+      if (identical(_closeFuture, future)) {
+        _closeFuture = null;
+      }
+    });
+    _closeFuture = future;
+    return future;
+  }
+
+  Future<void> _closeInternal() async {
+    final port = _commandPort ?? _pendingCommandPort;
+    final epochState = _epochState;
+    final isolate = _isolate;
+    final responsePort = _responsePort;
+    final errorPort = _errorPort;
+    final exitPort = _exitPort;
+
+    _commandPort = null;
+    _pendingCommandPort = null;
+    _epochState = null;
+    _isolate = null;
+    _responsePort = null;
+    _errorPort = null;
+    _exitPort = null;
+
+    if (port != null) {
+      final ackFuture = epochState != null
+          ? (epochState.closeAckFuture ??= _sendCloseWithAck(
+              port,
+              timeout: const Duration(seconds: 2),
+            ))
+          : _sendCloseWithAck(port, timeout: const Duration(seconds: 2));
+      await ackFuture;
+    }
+
+    responsePort?.close();
+    errorPort?.close();
+    exitPort?.close();
+    isolate?.kill(priority: Isolate.immediate);
+  }
+
+  static Future<void> _sendCloseWithAck(
+    SendPort port, {
+    required Duration timeout,
+  }) async {
+    final done = Completer<void>();
+    final ackPort = ReceivePort();
+    ackPort.listen((_) {
+      if (!done.isCompleted) {
+        done.complete();
+      }
+      ackPort.close();
+    });
+    try {
+      port.send({
+        'type': 'close',
+        'ackPort': ackPort.sendPort,
+        'ack': ackPort.sendPort,
+      });
+      await done.future.timeout(
+        timeout,
+        onTimeout: () => ackPort.close(),
+      );
+    } catch (_) {
+      ackPort.close();
+    }
   }
 
   void _failPending(Object error) {
@@ -326,17 +488,6 @@ class KittenTtsWorker implements KittenSynthesizer {
     }
   }
 
-  void _cleanupResources() {
-    _responsePort?.close();
-    _responsePort = null;
-    _errorPort?.close();
-    _errorPort = null;
-    _exitPort?.close();
-    _exitPort = null;
-    _isolate?.kill(priority: Isolate.immediate);
-    _isolate = null;
-  }
-
   void _disposePorts({
     required ReceivePort responsePort,
     required ReceivePort errorPort,
@@ -348,22 +499,131 @@ class KittenTtsWorker implements KittenSynthesizer {
   }
 }
 
-class _KittenWorkerInit {
-  const _KittenWorkerInit({
-    required this.modelPath,
-    required this.voicesPath,
-    required this.tokensPath,
-    required this.replyPort,
-  });
+/// Shared worker isolate command loop supporting queued asynchronous synthesis,
+/// `cancel_before` skipping, and deterministic `close` acknowledgement.
+@visibleForTesting
+void runKittenWorkerCommandLoop({
+  required SendPort replyPort,
+  required SynthesizedAudio Function({
+    required List<int> codepoints,
+    required int sid,
+    required double speed,
+  })
+  generate,
+  required void Function() onDispose,
+}) {
+  final commandPort = ReceivePort();
+  final queue = Queue<Map<dynamic, dynamic>>();
+  var cancelledBeforeId = 0;
+  var drainScheduled = false;
+  var isClosed = false;
 
-  final String modelPath;
-  final String voicesPath;
-  final String tokensPath;
-  final SendPort replyPort;
+  void scheduleDrain() {
+    if (drainScheduled || isClosed || queue.isEmpty) {
+      return;
+    }
+    drainScheduled = true;
+    Timer.run(() {
+      drainScheduled = false;
+      if (isClosed) {
+        queue.clear();
+        return;
+      }
+
+      while (queue.isNotEmpty) {
+        final next = queue.removeFirst();
+        final id = next['id'] as int?;
+        if (id == null || id < cancelledBeforeId) {
+          continue;
+        }
+
+        try {
+          final codepoints = (next['codepoints'] as List).cast<int>();
+          final sid = next['sid'] as int? ?? kDefaultKittenSpeakerId;
+          final speed =
+              (next['speed'] as num?)?.toDouble() ?? kDefaultKittenSpeechSpeed;
+
+          final audio = generate(
+            codepoints: codepoints,
+            sid: sid,
+            speed: speed,
+          );
+          if (!isClosed) {
+            replyPort.send({
+              'type': 'result',
+              'id': id,
+              'samples': TransferableTypedData.fromList([audio.samples]),
+              'sampleRate': audio.sampleRate,
+            });
+          }
+        } catch (e) {
+          if (!isClosed) {
+            replyPort.send({'type': 'error', 'id': id, 'error': '$e'});
+          }
+        }
+
+        // Yield back to the isolate event loop after a single inference so any
+        // `cancel_before` or `close` port messages preempt remaining items.
+        break;
+      }
+
+      if (!isClosed && queue.isNotEmpty) {
+        scheduleDrain();
+      }
+    });
+  }
+
+  replyPort.send(commandPort.sendPort);
+
+  commandPort.listen((message) {
+    if (message is! Map) return;
+    final type = message['type'];
+
+    if (type == 'close') {
+      isClosed = true;
+      queue.clear();
+      try {
+        onDispose();
+      } catch (_) {
+        // Best-effort native release.
+      }
+      commandPort.close();
+      final ack = (message['ackPort'] ?? message['ack']) as SendPort?;
+      ack?.send(true);
+      replyPort.send({'type': 'closed'});
+      return;
+    }
+
+    if (type == 'cancel_before') {
+      final beforeId = message['id'] as int?;
+      if (beforeId != null) {
+        cancelledBeforeId = math.max(cancelledBeforeId, beforeId);
+        queue.removeWhere((item) {
+          final itemId = item['id'] as int?;
+          return itemId == null || itemId < cancelledBeforeId;
+        });
+      }
+      return;
+    }
+
+    if (type == 'synthesize') {
+      if (isClosed) return;
+      final id = message['id'] as int?;
+      if (id == null || id < cancelledBeforeId) {
+        return;
+      }
+      queue.addLast(message);
+      scheduleDrain();
+    }
+  });
 }
 
-void _kittenWorkerMain(_KittenWorkerInit init) {
-  final commandPort = ReceivePort();
+void _kittenWorkerMain(Map<String, Object?> init) {
+  final replyPort = init['replyPort'] as SendPort;
+  final modelPath = init['modelPath'] as String;
+  final voicesPath = init['voicesPath'] as String;
+  final tokensPath = init['tokensPath'] as String;
+
   sherpa_onnx.OfflineTts? tts;
 
   try {
@@ -382,9 +642,9 @@ void _kittenWorkerMain(_KittenWorkerInit init) {
       sherpa_onnx.OfflineTtsConfig(
         model: sherpa_onnx.OfflineTtsModelConfig(
           kitten: sherpa_onnx.OfflineTtsKittenModelConfig(
-            model: init.modelPath,
-            voices: init.voicesPath,
-            tokens: init.tokensPath,
+            model: modelPath,
+            voices: voicesPath,
+            tokens: tokensPath,
           ),
           numThreads: 2,
           debug: false,
@@ -393,66 +653,37 @@ void _kittenWorkerMain(_KittenWorkerInit init) {
       ),
     );
   } catch (e) {
-    init.replyPort.send({'type': 'init_error', 'error': '$e'});
-    commandPort.close();
+    replyPort.send({'type': 'init_error', 'error': '$e'});
     return;
   }
 
-  init.replyPort.send(commandPort.sendPort);
-
-  commandPort.listen((message) {
-    if (message is! Map) return;
-    final type = message['type'];
-
-    if (type == 'close') {
-      try {
-        tts?.free();
-      } catch (_) {
-        // Best-effort native release.
+  runKittenWorkerCommandLoop(
+    replyPort: replyPort,
+    generate: ({
+      required List<int> codepoints,
+      required int sid,
+      required double speed,
+    }) {
+      final engine = tts;
+      if (engine == null) {
+        throw StateError('KittenTTS engine has been freed');
       }
+      final audio = engine.generateWithConfig(
+        text: '',
+        config: sherpa_onnx.OfflineTtsGenerationConfig(
+          sid: sid,
+          speed: speed,
+          phonemeCodepoints: [codepoints],
+        ),
+      );
+      return SynthesizedAudio(
+        samples: audio.samples,
+        sampleRate: audio.sampleRate,
+      );
+    },
+    onDispose: () {
+      tts?.free();
       tts = null;
-      commandPort.close();
-      final ack = message['ack'] as SendPort?;
-      ack?.send(true);
-      init.replyPort.send({'type': 'closed'});
-      return;
-    }
-
-    if (type == 'synthesize') {
-      final id = message['id'] as int;
-      try {
-        final engine = tts;
-        if (engine == null) {
-          init.replyPort.send({
-            'type': 'error',
-            'id': id,
-            'error': 'KittenTTS engine has been freed',
-          });
-          return;
-        }
-        final codepoints = (message['codepoints'] as List).cast<int>();
-        final sid = message['sid'] as int? ?? kDefaultKittenSpeakerId;
-        final speed =
-            (message['speed'] as num?)?.toDouble() ?? kDefaultKittenSpeechSpeed;
-
-        final audio = engine.generateWithConfig(
-          text: '',
-          config: sherpa_onnx.OfflineTtsGenerationConfig(
-            sid: sid,
-            speed: speed,
-            phonemeCodepoints: [codepoints],
-          ),
-        );
-
-        init.replyPort.send({
-          'type': 'result',
-          'id': id,
-          'samples': TransferableTypedData.fromList([audio.samples]),
-          'sampleRate': audio.sampleRate,
-        });
-      } catch (e) {
-        init.replyPort.send({'type': 'error', 'id': id, 'error': '$e'});
-      }
-    }
-  });
+    },
+  );
 }

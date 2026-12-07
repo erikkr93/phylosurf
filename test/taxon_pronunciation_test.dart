@@ -251,5 +251,43 @@ void main() {
         'environmental samples',
       );
     });
+
+    test(
+      'preserves internal-uppercase viral/strain acronyms and Roman numerals',
+      () {
+        expect(
+          formatScientificNameForAnglicizedTts('dsDNA viruses'),
+          'dsDNA viruses',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('ssRNA viruses'),
+          'ssRNA viruses',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('Escherichia coli ATCC 25922'),
+          'Escherikia coli ATCC 25922',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('ATCC PTA 1234'),
+          'ATCC PTA 1234',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('Synechococcus PSU 1'),
+          'Synekococcus PSU 1',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('Clade VIII'),
+          'Clade VIII',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('Group XVII'),
+          'Group XVII',
+        );
+        expect(
+          formatScientificNameForAnglicizedTts('Clade viii'),
+          'Clade viii',
+        );
+      },
+    );
   });
 }

@@ -58,8 +58,8 @@ class TtsValidationLabPage extends StatefulWidget {
 }
 
 class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
-  late final TtsLabController _controller;
-  late final bool _ownsController;
+  late TtsLabController _controller;
+  late bool _ownsController;
   late final TextEditingController _inputController;
   late final TextEditingController _customIpaController;
 
@@ -74,7 +74,23 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
     unawaited(_controller.init());
   }
 
-  void _onControllerChanged() {
+  @override
+  void didUpdateWidget(covariant TtsValidationLabPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _controller.removeListener(_onControllerChanged);
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _controller = widget.controller ?? TtsLabController();
+      _controller.addListener(_onControllerChanged);
+      _syncTextControllersFromController();
+      unawaited(_controller.init());
+    }
+  }
+
+  void _syncTextControllersFromController() {
     if (_inputController.text != _controller.inputText) {
       _inputController.value = TextEditingValue(
         text: _controller.inputText,
@@ -91,6 +107,10 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
         ),
       );
     }
+  }
+
+  void _onControllerChanged() {
+    _syncTextControllersFromController();
     if (mounted) {
       setState(() {});
     }
@@ -469,6 +489,7 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
                     _ModelComparisonCard(
                       spec: models[i],
                       state: _controller.stateFor(models[i].id),
+                      isActiveModel: _controller.activeModelId == models[i].id,
                       onPlay: () => _controller.synthesizeAndPlay(models[i]),
                       onStop: _controller.stop,
                       onDownload: () => _controller.downloadModel(models[i]),
@@ -492,6 +513,7 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
                       child: _ModelComparisonCard(
                         spec: left,
                         state: _controller.stateFor(left.id),
+                        isActiveModel: _controller.activeModelId == left.id,
                         onPlay: () => _controller.synthesizeAndPlay(left),
                         onStop: _controller.stop,
                         onDownload: () => _controller.downloadModel(left),
@@ -504,6 +526,8 @@ class _TtsValidationLabPageState extends State<TtsValidationLabPage> {
                           ? _ModelComparisonCard(
                               spec: right,
                               state: _controller.stateFor(right.id),
+                              isActiveModel:
+                                  _controller.activeModelId == right.id,
                               onPlay: () =>
                                   _controller.synthesizeAndPlay(right),
                               onStop: _controller.stop,
@@ -597,6 +621,7 @@ class _ModelComparisonCard extends StatelessWidget {
   const _ModelComparisonCard({
     required this.spec,
     required this.state,
+    required this.isActiveModel,
     required this.onPlay,
     required this.onStop,
     required this.onDownload,
@@ -605,6 +630,7 @@ class _ModelComparisonCard extends StatelessWidget {
 
   final KittenModelSpec spec;
   final ModelLabState state;
+  final bool isActiveModel;
   final VoidCallback onPlay;
   final VoidCallback onStop;
   final VoidCallback onDownload;
@@ -614,7 +640,7 @@ class _ModelComparisonCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isActive = state.isPlaying || state.isSynthesizing;
+    final isActive = isActiveModel || state.isPlaying || state.isSynthesizing;
 
     final (badgeLabel, badgeBg, badgeFg) = _statusBadge(colorScheme);
 

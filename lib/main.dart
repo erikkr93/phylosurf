@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -13,6 +14,7 @@ import 'services/kitten_taxon_speech_service.dart';
 import 'services/macos_platform_bridge.dart';
 import 'services/taxon_speech_service.dart';
 import 'state/taxonomy_controller.dart';
+import 'utils/clipboard_helper.dart';
 import 'utils/external_links.dart';
 import 'utils/platform_shortcuts.dart';
 import 'widgets/desktop_search_popover.dart';
@@ -143,10 +145,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   static const double _mobileTreeBaseRowExtent = 44.0;
   static const double _mobileTreeIndent = 14.0;
 
-  late final TaxonomyController _controller;
-  late final bool _ownsController;
-  late final TaxonSpeechService _speechService;
-  late final bool _ownsSpeechService;
+  late TaxonomyController _controller;
+  late bool _ownsController;
+  late TaxonSpeechService _speechService;
+  late bool _ownsSpeechService;
   int? _lastSelectedTaxId;
   bool _syncedVoicePreference = false;
   bool _hasRequestedInitialTreeFocus = false;
@@ -166,10 +168,17 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   int _mobileTabIndex = 0;
   double _activeTreeRowExtent = _desktopTreeBaseRowExtent;
   double _activeTreeIndent = _desktopTreeIndent;
-  double? _liveTreePaneWidth;
-  bool _isResizingDivider = false;
-  bool _isHoveringDivider = false;
-  int _topVisibleTreeIndex = 0;
+  final ValueNotifier<double?> _liveTreePaneWidth =
+      ValueNotifier<double?>(null);
+  final ValueNotifier<int> _topVisibleTreeIndex = ValueNotifier<int>(0);
+  bool _isLastBuildWide = false;
+  bool _topIndexSyncScheduled = false;
+  List<(TaxonNode, int)>? _lastTreeRowsForScrollSync;
+  List<(TaxonNode, int)>? _cachedGuideRows;
+  TaxonDetails? _cachedGuideDetails;
+  Int16List _cachedActiveUpToLevel = Int16List(0);
+  bool _lastSyncForce = false;
+  bool? _lastSyncCompactImport;
   String _typeAheadBuffer = '';
   Timer? _typeAheadTimer;
   int? _lastTreeTapTaxId;
@@ -193,14 +202,59 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     _lastSelectedTaxId = _controller.selectedTaxId;
     _controller.addListener(_onControllerChanged);
     _treeScrollController.addListener(_onTreeScrollChanged);
-    _treeFocusNode.addListener(_onPaneFocusChanged);
-    _inspectorFocusNode.addListener(_onPaneFocusChanged);
     FocusManager.instance.addListener(_onGlobalFocusChanged);
     _controller.init();
   }
 
-  void _onPaneFocusChanged() {
-    if (mounted) setState(() {});
+  @override
+  void didUpdateWidget(covariant TaxonomyHomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _controller.removeListener(_onControllerChanged);
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _controller = widget.controller ?? TaxonomyController();
+      _lastSelectedTaxId = _controller.selectedTaxId;
+      _syncedVoicePreference = false;
+      _hasRequestedInitialTreeFocus = false;
+      _lastMacOsMenuSignature = null;
+      _cachedMacOsMenus = null;
+      _cachedGuideRows = null;
+      _cachedGuideDetails = null;
+      _lastTreeRowsForScrollSync = null;
+      _liveTreePaneWidth.value = null;
+      _topVisibleTreeIndex.value = 0;
+      _controller.addListener(_onControllerChanged);
+      if (_controller.query.isEmpty) {
+        _searchController.clear();
+      } else {
+        _searchController.value = TextEditingValue(
+          text: _controller.query,
+          selection: TextSelection.collapsed(offset: _controller.query.length),
+        );
+      }
+      _controller.init();
+      if (_treeScrollController.hasClients) {
+        _treeScrollController.jumpTo(0);
+      }
+      if (_treeHorizontalScrollController.hasClients) {
+        _treeHorizontalScrollController.jumpTo(0);
+      }
+    }
+
+    if (widget.speechService != oldWidget.speechService) {
+      if (_speechService.isSpeaking || _speechService.isPreparing) {
+        unawaited(_speechService.stop());
+      }
+      if (_ownsSpeechService) {
+        _speechService.dispose();
+      }
+      _ownsSpeechService = widget.speechService == null;
+      _speechService = widget.speechService ?? KittenTaxonSpeechService();
+      _syncedVoicePreference = false;
+    }
   }
 
   void _onGlobalFocusChanged() {
@@ -223,12 +277,35 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   }
 
   void _onTreeScrollChanged() {
+    if (!_isLastBuildWide) return;
+    _syncTopVisibleTreeIndex();
+  }
+
+  void _syncTopVisibleTreeIndex() {
     if (!_treeScrollController.hasClients || _activeTreeRowExtent <= 0) return;
-    final topIdx =
-        (_treeScrollController.offset / _activeTreeRowExtent).floor();
-    if (topIdx != _topVisibleTreeIndex && mounted) {
-      setState(() => _topVisibleTreeIndex = topIdx);
+    final rowsLen = _controller.visibleTreeRows.length;
+    if (rowsLen <= 0) {
+      if (_topVisibleTreeIndex.value != 0) {
+        _topVisibleTreeIndex.value = 0;
+      }
+      return;
     }
+    final topIdx = (_treeScrollController.offset / _activeTreeRowExtent)
+        .floor()
+        .clamp(0, rowsLen - 1);
+    if (topIdx != _topVisibleTreeIndex.value) {
+      _topVisibleTreeIndex.value = topIdx;
+    }
+  }
+
+  void _scheduleTopVisibleTreeIndexSync() {
+    if (_topIndexSyncScheduled) return;
+    _topIndexSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _topIndexSyncScheduled = false;
+      if (!mounted || !_isLastBuildWide) return;
+      _syncTopVisibleTreeIndex();
+    });
   }
 
   void _onControllerChanged() {
@@ -283,14 +360,14 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     FocusManager.instance.removeListener(_onGlobalFocusChanged);
     _controller.removeListener(_onControllerChanged);
     _treeScrollController.removeListener(_onTreeScrollChanged);
-    _treeFocusNode.removeListener(_onPaneFocusChanged);
-    _inspectorFocusNode.removeListener(_onPaneFocusChanged);
     if (_ownsController) {
       _controller.dispose();
     }
     if (_ownsSpeechService) {
       _speechService.dispose();
     }
+    _liveTreePaneWidth.dispose();
+    _topVisibleTreeIndex.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
     _treeFocusNode.dispose();
@@ -387,6 +464,41 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
   }
 
+  void _applyCladeFocus(
+    int taxId, {
+    bool isBreadcrumbReset = false,
+    bool requestFocus = true,
+  }) {
+    if (isBreadcrumbReset) {
+      _controller.resetFocusRoot(taxId);
+    } else {
+      _controller.focusClade(taxId);
+    }
+    if (_treeHorizontalScrollController.hasClients) {
+      _treeHorizontalScrollController.jumpTo(0);
+    }
+    final selectedId = _controller.selectedTaxId;
+    if (selectedId != null &&
+        _controller.indexOfVisibleTaxon(selectedId) != null) {
+      _scrollTreeToTaxon(selectedId);
+    } else {
+      if (_treeScrollController.hasClients) {
+        _treeScrollController.jumpTo(0);
+      }
+      _topVisibleTreeIndex.value = 0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_treeScrollController.hasClients) {
+          _treeScrollController.jumpTo(0);
+        }
+        _syncTopVisibleTreeIndex();
+      });
+    }
+    if (requestFocus) {
+      _treeFocusNode.requestFocus();
+    }
+  }
+
   void _focusSelectedClade() {
     final node = _controller.selectedDetails?.node;
     if (node == null ||
@@ -394,20 +506,12 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         node.taxId == _controller.focusRootTaxId) {
       return;
     }
-    _controller.focusClade(node.taxId);
-    if (_treeHorizontalScrollController.hasClients) {
-      _treeHorizontalScrollController.jumpTo(0);
-    }
-    _treeFocusNode.requestFocus();
+    _applyCladeFocus(node.taxId);
   }
 
   void _resetCladeFocus() {
     if (!_controller.isCladeFocused) return;
-    _controller.resetFocusRoot();
-    if (_controller.selectedTaxId != null) {
-      _scrollTreeToTaxon(_controller.selectedTaxId!);
-    }
-    _treeFocusNode.requestFocus();
+    _applyCladeFocus(1, isBreadcrumbReset: true);
   }
 
   void _handleMacOsCloseWindow() {
@@ -440,22 +544,25 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   void _copySelectedScientificName() {
     final node = _controller.selectedDetails?.node;
     if (node == null) return;
-    Clipboard.setData(ClipboardData(text: node.scientificName))
-        .catchError((_) {});
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(content: Text('Copied "${node.scientificName}"')),
-      );
+    unawaited(
+      copyTextWithSnackBar(
+        context,
+        node.scientificName,
+        'Copied "${node.scientificName}"',
+      ),
+    );
   }
 
   void _copySelectedTaxId() {
     final node = _controller.selectedDetails?.node;
     if (node == null) return;
-    Clipboard.setData(ClipboardData(text: '${node.taxId}')).catchError((_) {});
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text('Copied TaxID ${node.taxId}')));
+    unawaited(
+      copyTextWithSnackBar(
+        context,
+        '${node.taxId}',
+        'Copied TaxID ${node.taxId}',
+      ),
+    );
   }
 
   void _copySelectedLineage() {
@@ -463,24 +570,26 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     if (details == null) return;
     final lineageText = formatLineageText(details.lineage);
     if (lineageText.isEmpty) return;
-    Clipboard.setData(ClipboardData(text: lineageText)).catchError((_) {});
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(const SnackBar(content: Text('Copied full lineage')));
+    unawaited(
+      copyTextWithSnackBar(
+        context,
+        lineageText,
+        'Copied full lineage',
+      ),
+    );
   }
 
   void _copySelectedSummary() {
     final details = _controller.selectedDetails;
     if (details == null) return;
     final text = buildShareTaxonText(details);
-    Clipboard.setData(ClipboardData(text: text)).catchError((_) {});
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text('Copied summary for "${details.node.scientificName}"'),
-        ),
-      );
+    unawaited(
+      copyTextWithSnackBar(
+        context,
+        text,
+        'Copied summary for "${details.node.scientificName}"',
+      ),
+    );
   }
 
   void _locateSelectedInTree({required bool isWide}) {
@@ -498,6 +607,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     if (_treeHorizontalScrollController.hasClients) {
       _treeHorizontalScrollController.jumpTo(0);
     }
+    _scheduleTopVisibleTreeIndexSync();
     if (isWide) _treeFocusNode.requestFocus();
   }
 
@@ -721,13 +831,20 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   LogicalKeyboardKey.comma,
                   meta: true,
                 ),
-                onSelected:
-                    hasDb && isCurrentRoute ? _openSettingsDialog : null,
+                onSelected: hasDb && isCurrentRoute
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _openSettingsDialog();
+                      }
+                    : null,
               ),
               PlatformMenuItem(
                 label: 'Check for Taxonomy Updates…',
                 onSelected: hasDb && !isSyncing && isCurrentRoute
-                    ? () => _runDbSync(force: false)
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        unawaited(_runDbSync(force: false));
+                      }
                     : null,
               ),
             ],
@@ -934,8 +1051,12 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   LogicalKeyboardKey.keyF,
                   meta: true,
                 ),
-                onSelected:
-                    hasDb && isCurrentRoute ? _focusDesktopSearch : null,
+                onSelected: hasDb && isCurrentRoute
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _focusDesktopSearch();
+                      }
+                    : null,
               ),
               PlatformMenuItem(
                 label: 'Quick Jump…',
@@ -943,8 +1064,12 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   LogicalKeyboardKey.keyK,
                   meta: true,
                 ),
-                onSelected:
-                    hasDb && isCurrentRoute ? _focusDesktopSearch : null,
+                onSelected: hasDb && isCurrentRoute
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _focusDesktopSearch();
+                      }
+                    : null,
               ),
             ],
           ),
@@ -1039,8 +1164,12 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   meta: true,
                   shift: true,
                 ),
-                onSelected:
-                    hasDb && isCurrentRoute ? _openBookmarksDialog : null,
+                onSelected: hasDb && isCurrentRoute
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _openBookmarksDialog();
+                      }
+                    : null,
               ),
               PlatformMenuItem(
                 label: 'Pronounce Scientific Name',
@@ -1068,7 +1197,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   meta: true,
                 ),
                 onSelected: hasDb && isCurrentRoute
-                    ? () => _treeFocusNode.requestFocus()
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _treeFocusNode.requestFocus();
+                      }
                     : null,
               ),
               PlatformMenuItem(
@@ -1078,7 +1210,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   meta: true,
                 ),
                 onSelected: hasDb && isCurrentRoute
-                    ? () => _inspectorFocusNode.requestFocus()
+                    ? () {
+                        unawaited(MacosPlatformBridge.showWindow());
+                        _inspectorFocusNode.requestFocus();
+                      }
                     : null,
               ),
             ],
@@ -1098,6 +1233,18 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       PlatformMenu(
         label: 'Window',
         menus: [
+          PlatformMenuItemGroup(
+            members: [
+              PlatformMenuItem(
+                label: 'Main Window',
+                shortcut: const SingleActivator(
+                  LogicalKeyboardKey.keyN,
+                  meta: true,
+                ),
+                onSelected: () => unawaited(MacosPlatformBridge.showWindow()),
+              ),
+            ],
+          ),
           PlatformMenuItemGroup(
             members: [
               if (PlatformProvidedMenuItem.hasMenu(
@@ -1161,15 +1308,14 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     final theme = Theme.of(context);
     final size = MediaQuery.sizeOf(context);
     final isWide = _isWideViewport(size);
+    _isLastBuildWide = isWide;
     final isLight = theme.brightness == Brightness.light;
     final isMac = isMacOSPlatform;
     final status = _controller.status;
 
     final canSystemPop = isWide ||
         !_controller.hasDatabase ||
-        (_mobileTabIndex == 0 &&
-            _controller.query.trim().isEmpty &&
-            !_controller.canGoBack);
+        (_mobileTabIndex == 0 && !_controller.canGoBack);
 
     final overlayStyle = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
@@ -1509,83 +1655,110 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
 
     if (isWide) {
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final maxTreeWidth =
-              math.max(260.0, math.min(900.0, constraints.maxWidth - 380.0));
-          final defaultTreeWidth =
-              (constraints.maxWidth * 0.36).clamp(300.0, 420.0);
-          final treeWidth = (_liveTreePaneWidth ??
-                  _controller.desktopTreePaneWidth ??
-                  defaultTreeWidth)
-              .clamp(240.0, maxTreeWidth);
-
-          return Column(
-            children: [
-              if (_controller.isSyncing || _controller.syncError != null)
-                _buildSyncBanner(theme),
-              _buildDesktopSearchHeader(theme),
-              const Divider(height: 1),
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SizedBox(
-                      width: treeWidth,
-                      child: _buildTreePane(theme, isCompact: false),
-                    ),
-                    _buildResizableSplitDivider(
-                      theme,
-                      currentWidth: treeWidth,
-                      minWidth: 240.0,
-                      maxWidth: maxTreeWidth,
-                    ),
-                    Expanded(
-                      child: Column(
-                        children: [
-                          AnimatedContainer(
-                            duration: const Duration(milliseconds: 120),
-                            height: 2,
-                            color: _inspectorFocusNode.hasFocus
-                                ? theme.colorScheme.primary
-                                : Colors.transparent,
-                          ),
-                          Expanded(
-                            child: TaxonInspectorView(
-                              controller: _controller,
-                              speechService: _speechService,
-                              scrollController: _inspectorScrollController,
-                              focusNode: _inspectorFocusNode,
-                              isCompact: false,
-                              isSheet: false,
-                              onSelectTaxon: (taxId) => _revealAndScroll(
-                                taxId,
-                                clearSearch: false,
-                                focusTree: false,
-                              ),
-                              onSecondaryTapTaxon: (ctx, node, pos) =>
-                                  _openDesktopContextMenu(
-                                ctx,
-                                node,
-                                pos,
-                                includeLocateInTree: true,
-                              ),
-                              onToggleSpeak: _toggleSpeakTaxon,
-                              onSearchGoogle: _searchGoogleName,
-                              onAskGemini: _askGeminiForTaxon,
-                              onOpenNcbiTaxonomy: _openNcbiTaxonomy,
-                              onShareTaxon: _shareTaxon,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+      final treePane = _buildTreePane(theme, isCompact: false);
+      final inspectorPane = Column(
+        children: [
+          ListenableBuilder(
+            listenable: _inspectorFocusNode,
+            builder: (context, _) => AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              height: 2,
+              color: _inspectorFocusNode.hasFocus
+                  ? theme.colorScheme.primary
+                  : Colors.transparent,
+            ),
+          ),
+          Expanded(
+            child: TaxonInspectorView(
+              controller: _controller,
+              speechService: _speechService,
+              scrollController: _inspectorScrollController,
+              focusNode: _inspectorFocusNode,
+              isCompact: false,
+              isSheet: false,
+              onSelectTaxon: (taxId) => _revealAndScroll(
+                taxId,
+                clearSearch: false,
+                focusTree: false,
               ),
-            ],
-          );
-        },
+              onSecondaryTapTaxon: (ctx, node, pos) => _openDesktopContextMenu(
+                ctx,
+                node,
+                pos,
+                includeLocateInTree: true,
+              ),
+              onToggleSpeak: _toggleSpeakTaxon,
+              onSearchGoogle: _searchGoogleName,
+              onAskGemini: _askGeminiForTaxon,
+              onOpenNcbiTaxonomy: _openNcbiTaxonomy,
+              onShareTaxon: _shareTaxon,
+            ),
+          ),
+        ],
+      );
+
+      return Column(
+        children: [
+          if (_controller.isSyncing || _controller.syncError != null)
+            _buildSyncBanner(theme),
+          _buildDesktopSearchHeader(theme),
+          const Divider(height: 1),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final maxTreeWidth = math.max(
+                  260.0,
+                  math.min(900.0, constraints.maxWidth - 380.0),
+                );
+                final defaultTreeWidth =
+                    (constraints.maxWidth * 0.36).clamp(300.0, 420.0);
+
+                return ValueListenableBuilder<double?>(
+                  valueListenable: _liveTreePaneWidth,
+                  builder: (context, liveWidth, _) {
+                    final treeWidth = (liveWidth ??
+                            _controller.desktopTreePaneWidth ??
+                            defaultTreeWidth)
+                        .clamp(240.0, maxTreeWidth);
+
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          width: treeWidth,
+                          child: treePane,
+                        ),
+                        _ResizableSplitDivider(
+                          currentWidth: treeWidth,
+                          minWidth: 240.0,
+                          maxWidth: maxTreeWidth,
+                          onDragUpdateWidth: (next) {
+                            _liveTreePaneWidth.value = next;
+                          },
+                          onDragEndWidth: () {
+                            final finalWidth = _liveTreePaneWidth.value;
+                            if (finalWidth != null) {
+                              _controller.setDesktopTreePaneWidth(finalWidth);
+                            }
+                            _liveTreePaneWidth.value = null;
+                          },
+                          onDragCancel: () {
+                            _liveTreePaneWidth.value = null;
+                          },
+                          onResetWidth: () {
+                            _liveTreePaneWidth.value = null;
+                            _controller.setDesktopTreePaneWidth(null);
+                          },
+                        ),
+                        Expanded(child: inspectorPane),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
       );
     }
 
@@ -1603,69 +1776,6 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _buildResizableSplitDivider(
-    ThemeData theme, {
-    required double currentWidth,
-    required double minWidth,
-    required double maxWidth,
-  }) {
-    final isActive = _isResizingDivider || _isHoveringDivider;
-    return MouseRegion(
-      cursor: SystemMouseCursors.resizeColumn,
-      onEnter: (_) => setState(() => _isHoveringDivider = true),
-      onExit: (_) => setState(() => _isHoveringDivider = false),
-      child: Tooltip(
-        message: 'Drag to resize · Double-click to reset',
-        waitDuration: const Duration(milliseconds: 700),
-        child: GestureDetector(
-          key: const ValueKey('desktop_split_pane_divider'),
-          behavior: HitTestBehavior.translucent,
-          onHorizontalDragStart: (_) {
-            setState(() {
-              _isResizingDivider = true;
-              _liveTreePaneWidth = currentWidth;
-            });
-          },
-          onHorizontalDragUpdate: (details) {
-            final next = ((_liveTreePaneWidth ?? currentWidth) +
-                    details.delta.dx)
-                .clamp(minWidth, maxWidth);
-            setState(() => _liveTreePaneWidth = next);
-          },
-          onHorizontalDragEnd: (_) {
-            final finalWidth = _liveTreePaneWidth;
-            setState(() => _isResizingDivider = false);
-            if (finalWidth != null) {
-              _controller.setDesktopTreePaneWidth(finalWidth);
-            }
-          },
-          onHorizontalDragCancel: () {
-            setState(() {
-              _isResizingDivider = false;
-              _liveTreePaneWidth = null;
-            });
-          },
-          onDoubleTap: () {
-            setState(() => _liveTreePaneWidth = null);
-            _controller.setDesktopTreePaneWidth(null);
-          },
-          child: SizedBox(
-            width: 8,
-            child: Center(
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
-                width: isActive ? 3 : 1,
-                color: isActive
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.outlineVariant,
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -1836,7 +1946,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                 onSubmitted: (_) =>
                     FocusManager.instance.primaryFocus?.unfocus(),
                 decoration: InputDecoration(
-                  hintText: 'Search scientific or common name...',
+                  hintText: 'Search scientific name, common name, or TaxID...',
                   prefixIcon: const Icon(Icons.search),
                   suffixIcon: _controller.query.isNotEmpty
                       ? IconButton(
@@ -2203,18 +2313,15 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       taxon: taxon,
       isBookmarked: _controller.isBookmarked(taxon.taxId),
       lineageText: lineageText,
-      onFocusClade: (includeTreeActions && canExpand && taxon.taxId != _controller.focusRootTaxId)
-          ? () {
-              _controller.focusClade(taxon.taxId);
-              if (_treeHorizontalScrollController.hasClients) {
-                _treeHorizontalScrollController.jumpTo(0);
-              }
-              _treeFocusNode.requestFocus();
-            }
+      onFocusClade: (includeTreeActions &&
+              canExpand &&
+              taxon.taxId != _controller.focusRootTaxId)
+          ? () => _applyCladeFocus(taxon.taxId)
           : null,
       onCollapseSubtree: (includeTreeActions && isExpanded)
           ? () {
               _controller.collapseSubtree(taxon.taxId);
+              _scheduleTopVisibleTreeIndexSync();
               _treeFocusNode.requestFocus();
             }
           : null,
@@ -2242,6 +2349,8 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   }
 
   Future<void> _runDbSync({bool force = false, bool? compactImport}) async {
+    _lastSyncForce = force;
+    _lastSyncCompactImport = compactImport;
     final result = await _controller.syncFromNcbi(
       force: force,
       compactImport: compactImport,
@@ -2449,7 +2558,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
             if (isError) ...[
               const SizedBox(width: 8),
               TextButton(
-                onPressed: () => _runDbSync(force: false),
+                onPressed: () => _runDbSync(
+                  force: _lastSyncForce,
+                  compactImport: _lastSyncCompactImport,
+                ),
                 style: TextButton.styleFrom(
                   foregroundColor: fgColor,
                   visualDensity: VisualDensity.compact,
@@ -2595,16 +2707,13 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     TaxonNode taxon,
   ) async {
     final prompt = buildGeminiSummaryPrompt(taxon);
-    Clipboard.setData(ClipboardData(text: prompt)).catchError((_) {});
-    if (feedbackContext.mounted) {
-      ScaffoldMessenger.of(feedbackContext)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(
-            content: Text('Prompt copied to clipboard — paste it in Gemini.'),
-          ),
-        );
-    }
+    unawaited(
+      copyTextWithSnackBar(
+        feedbackContext,
+        prompt,
+        'Prompt copied to clipboard — paste it in Gemini.',
+      ),
+    );
     final uri = buildGeminiUri();
     final ok = await openExternalUri(uri, launcher: widget.uriLauncher);
     if (!ok && feedbackContext.mounted) {
@@ -2639,20 +2748,13 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         anchorRect: anchorRect,
       );
     }
-    if (!shared) {
-      Clipboard.setData(ClipboardData(text: text)).catchError((_) {});
-      HapticFeedback.selectionClick();
-      if (feedbackContext.mounted) {
-        ScaffoldMessenger.of(feedbackContext)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text(
-                'Copied summary for "${details.node.scientificName}"',
-              ),
-            ),
-          );
-      }
+    if (!shared && feedbackContext.mounted) {
+      await copyTextWithSnackBar(
+        feedbackContext,
+        text,
+        'Copied summary for "${details.node.scientificName}"',
+        haptic: true,
+      );
     }
   }
 
@@ -2682,6 +2784,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                 _activeTreeRowExtent / 2)
             .clamp(0.0, pos.maxScrollExtent);
         _treeScrollController.jumpTo(targetY);
+        _syncTopVisibleTreeIndex();
       }
 
       if (_treeHorizontalScrollController.hasClients) {
@@ -2714,7 +2817,8 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       final hPos = _treeHorizontalScrollController.position;
       final rowX = depth * _activeTreeIndent;
       final visibleLeft = hPos.pixels + 12.0;
-      final visibleRight = hPos.pixels + math.max(80.0, hPos.viewportDimension - 180.0);
+      final visibleRight =
+          hPos.pixels + math.max(80.0, hPos.viewportDimension - 180.0);
       if (rowX < visibleLeft || rowX > visibleRight) {
         final targetX = (rowX - 36.0).clamp(0.0, hPos.maxScrollExtent);
         _treeHorizontalScrollController.jumpTo(targetX);
@@ -2722,17 +2826,33 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
   }
 
-  void _handleTreeTypeAhead(List<(TaxonNode, int)> rows, String char) {
+  int _resolveTreeAnchorIndex() {
+    final selectedId = _controller.selectedTaxId;
+    if (selectedId != null) {
+      final direct = _controller.indexOfVisibleTaxon(selectedId);
+      if (direct != null) return direct;
+      final lineage = _controller.selectedDetails?.lineage;
+      if (lineage != null) {
+        for (int i = lineage.length - 1; i >= 0; i--) {
+          final ancIdx = _controller.indexOfVisibleTaxon(lineage[i].taxId);
+          if (ancIdx != null) return ancIdx;
+        }
+      }
+    }
+    return 0;
+  }
+
+  void _handleTreeTypeAhead(String char) {
+    final rows = _controller.visibleTreeRows;
+    if (rows.isEmpty) return;
+
     _typeAheadTimer?.cancel();
     _typeAheadBuffer = '$_typeAheadBuffer$char'.toLowerCase();
     _typeAheadTimer = Timer(const Duration(milliseconds: 700), () {
       _typeAheadBuffer = '';
     });
 
-    final selectedId = _controller.selectedTaxId;
-    final startIdx = (selectedId != null
-            ? (_controller.indexOfVisibleTaxon(selectedId) ?? 0)
-            : 0);
+    final startIdx = _resolveTreeAnchorIndex().clamp(0, rows.length - 1);
     // Start searching from the next row when single-char repeating, or current
     // row when extending a multi-char prefix.
     final searchStart = _typeAheadBuffer.length == 1
@@ -2750,10 +2870,8 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
   }
 
-  KeyEventResult _handleTreeKeyEvent(
-    List<(TaxonNode, int)> rows,
-    KeyEvent event,
-  ) {
+  KeyEventResult _handleTreeKeyEvent(KeyEvent event) {
+    final rows = _controller.visibleTreeRows;
     final key = event.logicalKey;
     final hw = HardwareKeyboard.instance;
     final isShift = hw.isShiftPressed;
@@ -2769,16 +2887,11 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         final wasPan = _spacePanUsed;
         _spacePanUsed = false;
         if (!wasPan && !isCtrl && !isMeta && !isAlt) {
-          final selectedId = _controller.selectedTaxId;
-          final currentIndex = (selectedId != null
-                  ? _controller.indexOfVisibleTaxon(selectedId)
-                  : null) ??
-              0;
-          if (currentIndex >= 0 && currentIndex < rows.length) {
-            final node = rows[currentIndex].$1;
-            if (_controller.canExpandNode(node)) {
-              _controller.toggleExpanded(node.taxId);
-            }
+          final currentIndex =
+              _resolveTreeAnchorIndex().clamp(0, rows.length - 1);
+          final node = rows[currentIndex].$1;
+          if (_controller.canExpandNode(node)) {
+            _controller.toggleExpanded(node.taxId);
           }
         }
         return KeyEventResult.handled;
@@ -2792,11 +2905,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     if (rows.isEmpty) return KeyEventResult.ignored;
 
     final isRepeat = event is KeyRepeatEvent;
-
-    final selectedId = _controller.selectedTaxId;
-    final currentIndex =
-        (selectedId != null ? _controller.indexOfVisibleTaxon(selectedId) : null) ??
-            0;
+    final currentIndex = _resolveTreeAnchorIndex().clamp(0, rows.length - 1);
 
     if (key == LogicalKeyboardKey.space) {
       if (!isRepeat) {
@@ -2886,10 +2995,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       }
       final node = rows[currentIndex].$1;
       if (isShift && _controller.canExpandNode(node)) {
-        _controller.focusClade(node.taxId);
-        if (_treeHorizontalScrollController.hasClients) {
-          _treeHorizontalScrollController.jumpTo(0);
-        }
+        _applyCladeFocus(node.taxId);
         return KeyEventResult.handled;
       }
       if (_controller.canExpandNode(node)) {
@@ -2916,6 +3022,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       }
       if (isShift && _controller.expandedIds.contains(node.taxId)) {
         _controller.collapseSubtree(node.taxId);
+        _scheduleTopVisibleTreeIndexSync();
         return KeyEventResult.handled;
       }
       if (_controller.expandedIds.contains(node.taxId)) {
@@ -2934,10 +3041,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         key == LogicalKeyboardKey.numpadEnter) {
       final node = rows[currentIndex].$1;
       if ((isCtrl || isMeta) && _controller.canExpandNode(node)) {
-        _controller.focusClade(node.taxId);
-        if (_treeHorizontalScrollController.hasClients) {
-          _treeHorizontalScrollController.jumpTo(0);
-        }
+        _applyCladeFocus(node.taxId);
         return KeyEventResult.handled;
       }
       if (_controller.canExpandNode(node)) {
@@ -2947,8 +3051,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
     if (key == LogicalKeyboardKey.pageDown && _treeScrollController.hasClients) {
       final pos = _treeScrollController.position;
-      final pageRows =
-          math.max(1, (pos.viewportDimension / _activeTreeRowExtent).floor() - 1);
+      final pageRows = math.max(
+        1,
+        (pos.viewportDimension / _activeTreeRowExtent).floor() - 1,
+      );
       final nextIndex = (currentIndex + pageRows).clamp(0, rows.length - 1);
       final target = rows[nextIndex];
       _controller.selectTaxon(target.$1.taxId, debounceRecord: isRepeat);
@@ -2957,8 +3063,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     }
     if (key == LogicalKeyboardKey.pageUp && _treeScrollController.hasClients) {
       final pos = _treeScrollController.position;
-      final pageRows =
-          math.max(1, (pos.viewportDimension / _activeTreeRowExtent).floor() - 1);
+      final pageRows = math.max(
+        1,
+        (pos.viewportDimension / _activeTreeRowExtent).floor() - 1,
+      );
       final prevIndex = (currentIndex - pageRows).clamp(0, rows.length - 1);
       final target = rows[prevIndex];
       _controller.selectTaxon(target.$1.taxId, debounceRecord: isRepeat);
@@ -2977,7 +3085,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
             (code >= 97 && code <= 122);
         if (isAlphaNum &&
             !(_typeAheadBuffer.isEmpty && (ch == 'p' || ch == 'P'))) {
-          _handleTreeTypeAhead(rows, ch);
+          _handleTreeTypeAhead(ch);
           return KeyEventResult.handled;
         }
       }
@@ -2986,12 +3094,14 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     return KeyEventResult.ignored;
   }
 
-  List<TaxonNode> _computeStickyAncestors(List<(TaxonNode, int)> rows) {
-    if (_topVisibleTreeIndex <= 0 ||
-        _topVisibleTreeIndex >= rows.length) {
-      return const [];
-    }
-    final (topNode, topDepth) = rows[_topVisibleTreeIndex];
+  List<TaxonNode> _computeStickyAncestors(
+    List<(TaxonNode, int)> rows,
+    int topIndex,
+  ) {
+    if (rows.isEmpty) return const [];
+    final clampedIndex = topIndex.clamp(0, rows.length - 1);
+    if (clampedIndex <= 0) return const [];
+    final (topNode, topDepth) = rows[clampedIndex];
     if (topDepth <= 0) return const [];
     final ancestors = <TaxonNode>[];
     var cursorParentId = topNode.parentTaxId;
@@ -3009,19 +3119,32 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     return ancestors.reversed.toList(growable: false);
   }
 
-  Set<int> _computeSelectedAncestorDepths(List<(TaxonNode, int)> rows) {
+  Int16List _computeActiveUpToLevels(List<(TaxonNode, int)> rows) {
     final selectedDetails = _controller.selectedDetails;
-    if (selectedDetails == null) return const {};
-    final selectedLineageIds = {
-      for (final n in selectedDetails.lineage) n.taxId,
-    };
-    final depths = <int>{};
-    for (final r in rows) {
-      if (selectedLineageIds.contains(r.$1.taxId)) {
-        depths.add(r.$2);
+    if (identical(rows, _cachedGuideRows) &&
+        identical(selectedDetails, _cachedGuideDetails)) {
+      return _cachedActiveUpToLevel;
+    }
+    _cachedGuideRows = rows;
+    _cachedGuideDetails = selectedDetails;
+    final result = Int16List(rows.length);
+    result.fillRange(0, rows.length, -1);
+    if (selectedDetails == null || rows.isEmpty) {
+      _cachedActiveUpToLevel = result;
+      return result;
+    }
+    for (final anc in selectedDetails.lineage) {
+      final i = _controller.indexOfVisibleTaxon(anc.taxId);
+      if (i == null || i < 0 || i >= rows.length) continue;
+      final level = rows[i].$2;
+      for (int j = i + 1; j < rows.length && rows[j].$2 > level; j++) {
+        if (level > result[j]) {
+          result[j] = level;
+        }
       }
     }
-    return depths;
+    _cachedActiveUpToLevel = result;
+    return result;
   }
 
   Widget _buildTreePane(ThemeData theme, {required bool isCompact}) {
@@ -3049,24 +3172,30 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     _activeTreeRowExtent = rowExtent;
     _activeTreeIndent = indent;
 
-    final stickyAncestors =
-        !isCompact ? _computeStickyAncestors(rows) : const <TaxonNode>[];
-    final activeGuideDepths =
-        !isCompact ? _computeSelectedAncestorDepths(rows) : const <int>{};
+    if (!isCompact && !identical(rows, _lastTreeRowsForScrollSync)) {
+      _lastTreeRowsForScrollSync = rows;
+      _scheduleTopVisibleTreeIndexSync();
+    }
+
+    final activeUpToLevels =
+        !isCompact ? _computeActiveUpToLevels(rows) : Int16List(0);
 
     return Focus(
       focusNode: _treeFocusNode,
-      onKeyEvent: (_, event) => _handleTreeKeyEvent(rows, event),
+      onKeyEvent: (_, event) => _handleTreeKeyEvent(event),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!isCompact)
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 120),
-              height: 2,
-              color: _treeFocusNode.hasFocus
-                  ? theme.colorScheme.primary
-                  : Colors.transparent,
+            ListenableBuilder(
+              listenable: _treeFocusNode,
+              builder: (context, _) => AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                height: 2,
+                color: _treeFocusNode.hasFocus
+                    ? theme.colorScheme.primary
+                    : Colors.transparent,
+              ),
             ),
           Padding(
             padding: EdgeInsets.fromLTRB(12, isCompact ? 2 : 4, 6, 2),
@@ -3130,8 +3259,6 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
             ),
           ),
           if (_controller.isCladeFocused) _buildFocusCladeBar(theme),
-          if (stickyAncestors.isNotEmpty)
-            _buildStickyAncestorBar(theme, stickyAncestors),
           const Divider(height: 1),
           Expanded(
             child: LayoutBuilder(
@@ -3140,7 +3267,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                   constraints.maxWidth,
                   360.0 + maxDepth * indent,
                 );
-                return Scrollbar(
+                final treeViewport = Scrollbar(
                   controller: _treeScrollController,
                   thumbVisibility: !isCompact && !isMac,
                   notificationPredicate: (n) =>
@@ -3184,6 +3311,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                                     .contains(taxon.taxId);
                                 final isSelected =
                                     taxon.taxId == _controller.selectedTaxId;
+                                final activeUpToLevel =
+                                    (!isCompact && index < activeUpToLevels.length)
+                                        ? activeUpToLevels[index]
+                                        : -1;
 
                                 return _buildTreeRow(
                                   context,
@@ -3196,7 +3327,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                                   isCompact: isCompact,
                                   rowExtent: rowExtent,
                                   indent: indent,
-                                  activeGuideDepths: activeGuideDepths,
+                                  activeUpToLevel: activeUpToLevel,
                                 );
                               },
                             ),
@@ -3205,6 +3336,35 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                       ),
                     ),
                   ),
+                );
+
+                if (isCompact) {
+                  return treeViewport;
+                }
+
+                return Stack(
+                  children: [
+                    Positioned.fill(child: treeViewport),
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _topVisibleTreeIndex,
+                        builder: (context, topIndex, _) {
+                          final stickyAncestors =
+                              _computeStickyAncestors(rows, topIndex);
+                          if (stickyAncestors.isEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          return _buildStickyAncestorBar(
+                            theme,
+                            stickyAncestors,
+                          );
+                        },
+                      ),
+                    ),
+                  ],
                 );
               },
             ),
@@ -3249,13 +3409,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                         borderRadius: BorderRadius.circular(4),
                         onTap: i == lineage.length - 1
                             ? null
-                            : () {
-                                _controller.resetFocusRoot(lineage[i].taxId);
-                                if (_treeHorizontalScrollController
-                                    .hasClients) {
-                                  _treeHorizontalScrollController.jumpTo(0);
-                                }
-                              },
+                            : () => _applyCladeFocus(
+                                  lineage[i].taxId,
+                                  isBreadcrumbReset: true,
+                                ),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 4,
@@ -3307,49 +3464,56 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   ) {
     return Material(
       key: const ValueKey('tree_sticky_ancestor_bar'),
-      color: theme.colorScheme.surfaceContainerLow,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          reverse: true,
-          child: Row(
-            children: [
-              for (int i = 0; i < ancestors.length; i++) ...[
-                if (i > 0)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: Icon(
-                      Icons.chevron_right,
-                      size: 13,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                InkWell(
-                  borderRadius: BorderRadius.circular(4),
-                  onTap: () => _revealAndScroll(
-                    ancestors[i].taxId,
-                    clearSearch: false,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 3,
-                      vertical: 1,
-                    ),
-                    child: Text(
-                      ancestors[i].scientificName,
-                      style: theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.surfaceContainerLow.withValues(alpha: 0.96),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(color: theme.colorScheme.outlineVariant),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            reverse: true,
+            child: Row(
+              children: [
+                for (int i = 0; i < ancestors.length; i++) ...[
+                  if (i > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: Icon(
+                        Icons.chevron_right,
+                        size: 13,
                         color: theme.colorScheme.onSurfaceVariant,
-                        fontStyle:
-                            isItalicizedBiologicalRank(ancestors[i].rank)
-                                ? FontStyle.italic
-                                : FontStyle.normal,
+                      ),
+                    ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: () => _revealAndScroll(
+                      ancestors[i].taxId,
+                      clearSearch: false,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 1,
+                      ),
+                      child: Text(
+                        ancestors[i].scientificName,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontStyle:
+                              isItalicizedBiologicalRank(ancestors[i].rank)
+                                  ? FontStyle.italic
+                                  : FontStyle.normal,
+                        ),
                       ),
                     ),
                   ),
-                ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -3367,7 +3531,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     required bool isCompact,
     required double rowExtent,
     required double indent,
-    required Set<int> activeGuideDepths,
+    required int activeUpToLevel,
   }) {
     final chevronBoxWidth = isCompact ? 42.0 : 22.0;
     final leftPadding = (isCompact ? 4.0 : 6.0) + depth * indent;
@@ -3385,9 +3549,107 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       ),
     );
 
-    final selectionAlpha = isCompact
-        ? 0.55
-        : (_treeFocusNode.hasFocus ? 0.62 : 0.36);
+    Widget rowContent = Padding(
+      padding: EdgeInsets.only(left: leftPadding, right: 10),
+      child: Row(
+        children: [
+          SizedBox(
+            width: chevronBoxWidth,
+            height: rowExtent,
+            child: hasChildren
+                ? InkResponse(
+                    canRequestFocus: false,
+                    radius: isCompact ? 22 : 12,
+                    onTap: () {
+                      _treeFocusNode.requestFocus();
+                      if (isCompact) {
+                        HapticFeedback.selectionClick();
+                      }
+                      _controller.toggleExpanded(taxon.taxId);
+                    },
+                    child: Center(
+                      child: Icon(
+                        isExpanded ? Icons.expand_more : Icons.chevron_right,
+                        size: isCompact ? 20 : 16,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+          const SizedBox(width: 2),
+          Flexible(
+            child: isCompact
+                ? nameWidget
+                : Tooltip(
+                    message:
+                        '${taxon.scientificName} (${taxon.rank}, TaxID: ${taxon.taxId})',
+                    waitDuration: const Duration(milliseconds: 700),
+                    child: nameWidget,
+                  ),
+          ),
+          if (taxon.rank != 'no rank') ...[
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 6,
+                vertical: 1.5,
+              ),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                taxon.rank,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: isCompact ? 11 : 10,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    if (isSelected) {
+      if (isCompact) {
+        rowContent = DecoratedBox(
+          decoration: BoxDecoration(
+            color:
+                theme.colorScheme.primaryContainer.withValues(alpha: 0.55),
+            border: Border(
+              left: BorderSide(
+                color: theme.colorScheme.primary,
+                width: 3,
+              ),
+            ),
+          ),
+          child: rowContent,
+        );
+      } else {
+        rowContent = ListenableBuilder(
+          listenable: _treeFocusNode,
+          child: rowContent,
+          builder: (context, child) {
+            final alpha = _treeFocusNode.hasFocus ? 0.62 : 0.36;
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primaryContainer
+                    .withValues(alpha: alpha),
+                border: Border(
+                  left: BorderSide(
+                    color: theme.colorScheme.primary,
+                    width: 3,
+                  ),
+                ),
+              ),
+              child: child,
+            );
+          },
+        );
+      }
+    }
 
     return GestureDetector(
       onSecondaryTapDown: !isCompact
@@ -3413,17 +3675,22 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                 }
               }
             : null,
+        onTapCancel: () {
+          _ignoreNextTreeTap = false;
+        },
         onTap: () {
           if (_ignoreNextTreeTap) {
             _ignoreNextTreeTap = false;
             return;
           }
           _treeFocusNode.requestFocus();
+          final alreadySelected = taxon.taxId == _controller.selectedTaxId &&
+              _controller.selectedDetails != null;
           if (isCompact) {
             if (isSelected && hasChildren) {
               HapticFeedback.selectionClick();
               _controller.toggleExpanded(taxon.taxId);
-            } else {
+            } else if (!alreadySelected) {
               _controller.selectTaxon(taxon.taxId);
             }
             return;
@@ -3443,13 +3710,15 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
           } else {
             _lastTreeTapTaxId = taxon.taxId;
             _lastTreeTapTime = now;
-            _controller.selectTaxon(taxon.taxId);
+            if (!alreadySelected) {
+              _controller.selectTaxon(taxon.taxId);
+            }
           }
         },
         onLongPress: isCompact ? () => _openQuickActions(taxon) : null,
         child: CustomPaint(
           painter: depth > 0
-              ? _TreeDepthGuidePainter(
+              ? TreeDepthGuidePainter(
                   depth: depth,
                   indent: indent,
                   baseOffset: isCompact ? 24.0 : 16.0,
@@ -3457,85 +3726,10 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                       theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
                   activeColor:
                       theme.colorScheme.primary.withValues(alpha: 0.45),
-                  activeDepths: activeGuideDepths,
+                  activeUpToLevel: activeUpToLevel,
                 )
               : null,
-          child: Container(
-            decoration: isSelected
-                ? BoxDecoration(
-                    color: theme.colorScheme.primaryContainer
-                        .withValues(alpha: selectionAlpha),
-                    border: Border(
-                      left: BorderSide(
-                        color: theme.colorScheme.primary,
-                        width: 3,
-                      ),
-                    ),
-                  )
-                : null,
-            padding: EdgeInsets.only(left: leftPadding, right: 10),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: chevronBoxWidth,
-                  height: rowExtent,
-                  child: hasChildren
-                      ? InkResponse(
-                          canRequestFocus: false,
-                          radius: isCompact ? 22 : 12,
-                          onTap: () {
-                            _treeFocusNode.requestFocus();
-                            if (isCompact) {
-                              HapticFeedback.selectionClick();
-                            }
-                            _controller.toggleExpanded(taxon.taxId);
-                          },
-                          child: Center(
-                            child: Icon(
-                              isExpanded
-                                  ? Icons.expand_more
-                                  : Icons.chevron_right,
-                              size: isCompact ? 20 : 16,
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                const SizedBox(width: 2),
-                Flexible(
-                  child: isCompact
-                      ? nameWidget
-                      : Tooltip(
-                          message:
-                              '${taxon.scientificName} (${taxon.rank}, TaxID: ${taxon.taxId})',
-                          waitDuration: const Duration(milliseconds: 700),
-                          child: nameWidget,
-                        ),
-                ),
-                if (taxon.rank != 'no rank') ...[
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 1.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Text(
-                      taxon.rank,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: isCompact ? 11 : 10,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
+          child: rowContent,
         ),
       ),
     );
@@ -3548,14 +3742,104 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   }
 }
 
-class _TreeDepthGuidePainter extends CustomPainter {
-  const _TreeDepthGuidePainter({
+class _ResizableSplitDivider extends StatefulWidget {
+  const _ResizableSplitDivider({
+    required this.currentWidth,
+    required this.minWidth,
+    required this.maxWidth,
+    required this.onDragUpdateWidth,
+    required this.onDragEndWidth,
+    required this.onDragCancel,
+    required this.onResetWidth,
+  });
+
+  final double currentWidth;
+  final double minWidth;
+  final double maxWidth;
+  final ValueChanged<double> onDragUpdateWidth;
+  final VoidCallback onDragEndWidth;
+  final VoidCallback onDragCancel;
+  final VoidCallback onResetWidth;
+
+  @override
+  State<_ResizableSplitDivider> createState() => _ResizableSplitDividerState();
+}
+
+class _ResizableSplitDividerState extends State<_ResizableSplitDivider> {
+  bool _isHovering = false;
+  bool _isResizing = false;
+  double? _dragWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isActive = _isResizing || _isHovering;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) => setState(() => _isHovering = true),
+      onExit: (_) => setState(() => _isHovering = false),
+      child: Tooltip(
+        message: 'Drag to resize · Double-click to reset',
+        waitDuration: const Duration(milliseconds: 700),
+        child: GestureDetector(
+          key: const ValueKey('desktop_split_pane_divider'),
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (_) {
+            setState(() {
+              _isResizing = true;
+              _dragWidth = widget.currentWidth;
+            });
+            widget.onDragUpdateWidth(widget.currentWidth);
+          },
+          onHorizontalDragUpdate: (details) {
+            final base = _dragWidth ?? widget.currentWidth;
+            final next =
+                (base + details.delta.dx).clamp(widget.minWidth, widget.maxWidth);
+            _dragWidth = next;
+            widget.onDragUpdateWidth(next);
+          },
+          onHorizontalDragEnd: (_) {
+            _dragWidth = null;
+            setState(() => _isResizing = false);
+            widget.onDragEndWidth();
+          },
+          onHorizontalDragCancel: () {
+            _dragWidth = null;
+            setState(() => _isResizing = false);
+            widget.onDragCancel();
+          },
+          onDoubleTap: () {
+            _dragWidth = null;
+            widget.onResetWidth();
+          },
+          child: SizedBox(
+            width: 8,
+            child: Center(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: isActive ? 3 : 1,
+                color: isActive
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.outlineVariant,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+@visibleForTesting
+class TreeDepthGuidePainter extends CustomPainter {
+  const TreeDepthGuidePainter({
     required this.depth,
     required this.indent,
     required this.baseOffset,
     required this.color,
     required this.activeColor,
-    required this.activeDepths,
+    required this.activeUpToLevel,
   });
 
   final int depth;
@@ -3563,7 +3847,7 @@ class _TreeDepthGuidePainter extends CustomPainter {
   final double baseOffset;
   final Color color;
   final Color activeColor;
-  final Set<int> activeDepths;
+  final int activeUpToLevel;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -3576,19 +3860,18 @@ class _TreeDepthGuidePainter extends CustomPainter {
 
     for (int level = 0; level < depth; level++) {
       final x = baseOffset + level * indent;
-      final paint =
-          activeDepths.contains(level) ? activePaint : defaultPaint;
+      final paint = level <= activeUpToLevel ? activePaint : defaultPaint;
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), paint);
     }
   }
 
   @override
-  bool shouldRepaint(_TreeDepthGuidePainter oldDelegate) {
+  bool shouldRepaint(TreeDepthGuidePainter oldDelegate) {
     return depth != oldDelegate.depth ||
         indent != oldDelegate.indent ||
         baseOffset != oldDelegate.baseOffset ||
         color != oldDelegate.color ||
         activeColor != oldDelegate.activeColor ||
-        activeDepths.length != oldDelegate.activeDepths.length;
+        activeUpToLevel != oldDelegate.activeUpToLevel;
   }
 }

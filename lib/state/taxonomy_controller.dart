@@ -21,11 +21,19 @@ class TaxonomyController extends ChangeNotifier {
     NcbiSyncService? syncService,
     UserPreferencesStore? preferencesStore,
     Future<void> Function(bool enabled)? keepScreenOnHandler,
+    Future<Directory> Function()? supportDirProvider,
+    SearchWorker? searchWorker,
   })  : _repo = repository,
         _syncService = syncService ?? NcbiSyncService(),
         _preferencesStore = preferencesStore ??
-            UserPreferencesStore(inMemory: repository != null),
-        _keepScreenOnHandler = keepScreenOnHandler ?? _defaultKeepAwake;
+            UserPreferencesStore(
+              baseDirProvider: supportDirProvider,
+              inMemory: repository != null,
+            ),
+        _keepScreenOnHandler = keepScreenOnHandler ?? _defaultKeepAwake,
+        _supportDirProvider =
+            supportDirProvider ?? getApplicationSupportDirectory,
+        _searchWorker = searchWorker ?? SearchWorker();
 
   static Future<void> _defaultKeepAwake(bool enabled) async {
     await AndroidPlatformBridge.setKeepScreenOn(enabled);
@@ -33,12 +41,15 @@ class TaxonomyController extends ChangeNotifier {
   }
 
   static const int _maxRecents = 12;
+  static const int _maxNodeCacheEntries = 50000;
+  static const int _maxChildrenCacheEntries = 512;
 
   TaxonomyRepository? _repo;
   final NcbiSyncService _syncService;
   final UserPreferencesStore _preferencesStore;
   final Future<void> Function(bool enabled) _keepScreenOnHandler;
-  final SearchWorker _searchWorker = SearchWorker();
+  final Future<Directory> Function() _supportDirProvider;
+  final SearchWorker _searchWorker;
 
   DatabaseStatus? _status;
   bool _isInitializing = true;
@@ -165,6 +176,14 @@ class TaxonomyController extends ChangeNotifier {
   }
 
   bool canExpandNode(TaxonNode taxon) {
+    if (_expandedIds.contains(taxon.taxId) &&
+        (_childrenCache[taxon.taxId]?.isNotEmpty ?? false)) {
+      return true;
+    }
+    if (_childrenCache.containsKey(taxon.taxId) &&
+        _childrenCache[taxon.taxId]!.isEmpty) {
+      return false;
+    }
     if (taxon.childCount <= 0) return false;
     if (_hideSubspecies) {
       final rank = taxon.rank.trim().toLowerCase();
@@ -173,22 +192,111 @@ class TaxonomyController extends ChangeNotifier {
     return true;
   }
 
+  TaxonNode? _getOrLoadNode(int taxId) {
+    final cached = _nodeCache[taxId];
+    if (cached != null) return cached;
+    final loaded = _repo?.getNode(taxId);
+    if (loaded != null) {
+      _nodeCache[taxId] = loaded;
+    }
+    return loaded;
+  }
+
+  List<TaxonNode> _getOrLoadChildren(int taxId) {
+    final cached = _childrenCache[taxId];
+    if (cached != null) return cached;
+    final repo = _repo;
+    if (repo == null) return const [];
+    final children = repo.getChildren(
+      taxId,
+      hideNonSpecific: _hideNonSpecific,
+      hideSubspecies: _hideSubspecies,
+    );
+    final stored = children.isEmpty ? const <TaxonNode>[] : children;
+    _childrenCache[taxId] = stored;
+    for (final c in stored) {
+      _nodeCache[c.taxId] = c;
+    }
+    return stored;
+  }
+
+  void _pruneCachesIfNeeded() {
+    if (_nodeCache.length > _maxNodeCacheEntries ||
+        _childrenCache.length > _maxChildrenCacheEntries) {
+      _pruneCaches();
+    }
+  }
+
+  void _pruneCaches({bool forceNodePrune = false}) {
+    _childrenCache.removeWhere(
+      (taxId, _) => !_expandedIds.contains(taxId) && taxId != _focusRootTaxId,
+    );
+    if (!forceNodePrune && _nodeCache.length <= _maxNodeCacheEntries) {
+      return;
+    }
+    final keepIds = <int>{
+      1,
+      _focusRootTaxId,
+      ..._expandedIds,
+      ..._history,
+    };
+    for (final children in _childrenCache.values) {
+      for (final child in children) {
+        keepIds.add(child.taxId);
+      }
+    }
+    for (final node in _focusRootLineage) {
+      keepIds.add(node.taxId);
+    }
+    final selectedId = _selectedTaxId;
+    if (selectedId != null) {
+      keepIds.add(selectedId);
+    }
+    final details = _selectedDetails;
+    if (details != null) {
+      keepIds.add(details.node.taxId);
+      for (final node in details.lineage) {
+        keepIds.add(node.taxId);
+      }
+      for (final child in details.children) {
+        keepIds.add(child.taxId);
+      }
+    }
+    _nodeCache.removeWhere((taxId, _) => !keepIds.contains(taxId));
+  }
+
+  void _resetDatabaseState() {
+    _selectionRecordTimer?.cancel();
+    _searchDebounce?.cancel();
+    _nodeCache.clear();
+    _childrenCache.clear();
+    _expandedIds.clear();
+    _focusRootTaxId = 1;
+    _focusRootLineage = const [];
+    _history.clear();
+    _historyIndex = -1;
+    _selectedTaxId = null;
+    _selectedDetails = null;
+    _searchResults = const [];
+    _isSearching = false;
+    _searchSeq++;
+    _invalidateVisibleRows();
+  }
+
   Map<int, TaxonNode> get nodeCache => _nodeCache;
   Map<int, List<TaxonNode>> get childrenCache => _childrenCache;
   Set<int> get expandedIds => _expandedIds;
   bool get canGoBack => _historyIndex > 0;
   bool get canGoForward =>
       _historyIndex >= 0 && _historyIndex < _history.length - 1;
-  TaxonNode? get previousHistoryNode => canGoBack
-      ? (_nodeCache[_history[_historyIndex - 1]] ??
-          _repo?.getNode(_history[_historyIndex - 1]))
-      : null;
-  TaxonNode? get nextHistoryNode => canGoForward
-      ? (_nodeCache[_history[_historyIndex + 1]] ??
-          _repo?.getNode(_history[_historyIndex + 1]))
-      : null;
+  TaxonNode? get previousHistoryNode =>
+      canGoBack ? _getOrLoadNode(_history[_historyIndex - 1]) : null;
+  TaxonNode? get nextHistoryNode =>
+      canGoForward ? _getOrLoadNode(_history[_historyIndex + 1]) : null;
   int? get selectedTaxId => _selectedTaxId;
   TaxonDetails? get selectedDetails => _selectedDetails;
+
+  Future<void> flushPendingPreferences() => _preferencesStore.flush();
 
   Future<void> init() async {
     _isInitializing = true;
@@ -196,6 +304,7 @@ class TaxonomyController extends ChangeNotifier {
 
     try {
       final prefs = await _preferencesStore.load();
+      if (_isDisposed) return;
       _bookmarks
         ..clear()
         ..addAll(prefs.bookmarks);
@@ -216,15 +325,57 @@ class TaxonomyController extends ChangeNotifier {
         return;
       }
 
-      final dir = await getApplicationSupportDirectory();
-      final dbPath = p.join(dir.path, 'taxonomy.db');
-      if (File(dbPath).existsSync()) {
-        _repo = TaxonomyRepository.openFile(dbPath);
-        _status = _repo!.getStatus();
-        _loadInitialTree();
-        await _searchWorker.start(dbPath);
+      final dir = await _supportDirProvider();
+      if (_isDisposed) return;
+      final resolvedDbPath = p.join(dir.path, 'taxonomy.db');
+      if (File(resolvedDbPath).existsSync()) {
+        try {
+          final opened = TaxonomyRepository.openFile(resolvedDbPath);
+          _repo = opened;
+          final status = opened.getStatus();
+          _status = status;
+          if (!status.exists || status.nodeCount == 0) {
+            await _searchWorker.close();
+            final r = _repo;
+            _repo = null;
+            r?.close();
+            _resetDatabaseState();
+            _status = DatabaseStatus(
+              exists: false,
+              dbPath: resolvedDbPath,
+              dbSizeBytes: status.dbSizeBytes ?? 0,
+            );
+            if (_isDisposed) return;
+          } else {
+            _loadInitialTree();
+            await _searchWorker.start(resolvedDbPath);
+            if (_isDisposed) {
+              await _searchWorker.close();
+              final r = _repo;
+              _repo = null;
+              r?.close();
+              return;
+            }
+          }
+        } catch (e) {
+          final prevSize = _status?.dbSizeBytes ?? 0;
+          await _searchWorker.close();
+          final r = _repo;
+          _repo = null;
+          try {
+            r?.close();
+          } catch (_) {}
+          _resetDatabaseState();
+          _status = DatabaseStatus(
+            exists: false,
+            dbPath: resolvedDbPath,
+            dbSizeBytes: prevSize,
+          );
+          _syncError = 'Failed to open local database: $e';
+          if (_isDisposed) return;
+        }
       } else {
-        _status = DatabaseStatus(exists: false, dbPath: dbPath);
+        _status = DatabaseStatus(exists: false, dbPath: resolvedDbPath);
       }
     } catch (e) {
       _syncError = 'Failed to open local database: $e';
@@ -252,15 +403,9 @@ class TaxonomyController extends ChangeNotifier {
     if (root == null) return;
 
     _nodeCache[1] = root;
-    _expandedIds.add(1);
-    final rootChildren = repo.getChildren(
-      1,
-      hideNonSpecific: _hideNonSpecific,
-      hideSubspecies: _hideSubspecies,
-    );
-    _childrenCache[1] = rootChildren;
-    for (final c in rootChildren) {
-      _nodeCache[c.taxId] = c;
+    final rootChildren = _getOrLoadChildren(1);
+    if (rootChildren.isNotEmpty) {
+      _expandedIds.add(1);
     }
 
     _selectedTaxId = 1;
@@ -295,7 +440,7 @@ class TaxonomyController extends ChangeNotifier {
     _filter = value;
     _persistPreferences();
     if (_query.trim().isNotEmpty) {
-      _runSearch();
+      unawaited(_runSearch());
     } else {
       notifyListeners();
     }
@@ -319,18 +464,58 @@ class TaxonomyController extends ChangeNotifier {
     final repo = _repo;
     if (repo != null) {
       _childrenCache.clear();
-      for (final expandedId in _expandedIds) {
-        final children = repo.getChildren(
-          expandedId,
-          hideNonSpecific: _hideNonSpecific,
-          hideSubspecies: _hideSubspecies,
-        );
-        _childrenCache[expandedId] = children;
-        for (final c in children) {
-          _nodeCache[c.taxId] = c;
+      final previouslyExpanded = _expandedIds.toList();
+      for (final expandedId in previouslyExpanded) {
+        final children = _getOrLoadChildren(expandedId);
+        if (children.isEmpty) {
+          _expandedIds.remove(expandedId);
         }
       }
-      _invalidateVisibleRows();
+
+      if (_focusRootTaxId != 1) {
+        final focusChildren = _getOrLoadChildren(_focusRootTaxId);
+        if (focusChildren.isEmpty) {
+          final lineage = _focusRootLineage.isNotEmpty
+              ? _focusRootLineage
+              : repo.getLineage(_focusRootTaxId);
+          var newFocusId = 1;
+          var newFocusIndex = -1;
+          for (int i = lineage.length - 1; i >= 0; i--) {
+            final candidate = lineage[i];
+            if (candidate.taxId == _focusRootTaxId) continue;
+            _nodeCache[candidate.taxId] = candidate;
+            final candidateChildren = _getOrLoadChildren(candidate.taxId);
+            if (candidateChildren.isNotEmpty) {
+              newFocusId = candidate.taxId;
+              newFocusIndex = i;
+              break;
+            }
+          }
+
+          if (newFocusId == 1) {
+            _focusRootTaxId = 1;
+            _focusRootLineage = const [];
+            final root = _nodeCache[1] ?? repo.getNode(1);
+            if (root != null) {
+              _nodeCache[1] = root;
+            }
+            final rootChildren = _getOrLoadChildren(1);
+            if (rootChildren.isNotEmpty) {
+              _expandedIds.add(1);
+            } else {
+              _expandedIds.remove(1);
+            }
+          } else {
+            _focusRootTaxId = newFocusId;
+            _focusRootLineage = List<TaxonNode>.unmodifiable(
+              lineage.sublist(0, newFocusIndex + 1),
+            );
+            _expandedIds.add(newFocusId);
+            _getOrLoadChildren(newFocusId);
+          }
+        }
+      }
+
       if (_selectedTaxId != null) {
         _selectedDetails = repo.getTaxonDetails(
           _selectedTaxId!,
@@ -338,8 +523,10 @@ class TaxonomyController extends ChangeNotifier {
           hideSubspecies: _hideSubspecies,
         );
       }
+      _invalidateVisibleRows();
+      _pruneCaches(forceNodePrune: true);
       if (_query.trim().isNotEmpty) {
-        _runSearch();
+        unawaited(_runSearch());
         return;
       }
     }
@@ -347,19 +534,24 @@ class TaxonomyController extends ChangeNotifier {
   }
 
   Future<void> _runSearch() async {
+    _searchDebounce?.cancel();
     final repo = _repo;
     final q = _query.trim();
     final seq = ++_searchSeq;
     if (repo == null || q.isEmpty) {
       _isSearching = false;
       _searchResults = const [];
-      notifyListeners();
+      if (!_isDisposed) {
+        notifyListeners();
+      }
       return;
     }
 
     if (_searchWorker.isRunning) {
       _isSearching = true;
-      notifyListeners();
+      if (!_isDisposed) {
+        notifyListeners();
+      }
       try {
         final results = await _searchWorker.search(
           query: q,
@@ -372,6 +564,18 @@ class TaxonomyController extends ChangeNotifier {
         _searchResults = results;
       } catch (_) {
         if (_isDisposed || seq != _searchSeq) return;
+        final currentRepo = _repo;
+        if (currentRepo != null) {
+          _searchResults = currentRepo.fuzzySearch(
+            q,
+            filter: _filter,
+            hideNonSpecific: _hideNonSpecific,
+            hideSubspecies: _hideSubspecies,
+            limit: 40,
+          );
+        } else {
+          _searchResults = const [];
+        }
       } finally {
         if (!_isDisposed && seq == _searchSeq) {
           _isSearching = false;
@@ -390,7 +594,9 @@ class TaxonomyController extends ChangeNotifier {
       limit: 40,
     );
     _isSearching = false;
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   void toggleExpanded(int taxId) {
@@ -400,37 +606,38 @@ class TaxonomyController extends ChangeNotifier {
     if (_expandedIds.contains(taxId)) {
       _expandedIds.remove(taxId);
       _invalidateVisibleRows();
+      _pruneCachesIfNeeded();
       notifyListeners();
       return;
     }
 
     final node = _nodeCache[taxId] ?? repo.getNode(taxId);
-    if (node != null && !canExpandNode(node)) return;
+    if (node == null || !canExpandNode(node)) return;
 
-    if (node != null) {
-      _nodeCache[taxId] = node;
+    _nodeCache[taxId] = node;
+    final children = _getOrLoadChildren(taxId);
+    if (children.isEmpty) {
+      _childrenCache[taxId] = const [];
+      _invalidateVisibleRows();
+      notifyListeners();
+      return;
     }
+
     _expandedIds.add(taxId);
-    if (!_childrenCache.containsKey(taxId)) {
-      final children = repo.getChildren(
-        taxId,
-        hideNonSpecific: _hideNonSpecific,
-        hideSubspecies: _hideSubspecies,
-      );
-      _childrenCache[taxId] = children;
-      for (final c in children) {
-        _nodeCache[c.taxId] = c;
-      }
-    }
     _invalidateVisibleRows();
+    _pruneCachesIfNeeded();
     notifyListeners();
   }
 
   void collapseAll() {
     _expandedIds.clear();
     if (_nodeCache.containsKey(_focusRootTaxId)) {
-      _expandedIds.add(_focusRootTaxId);
+      final focusChildren = _getOrLoadChildren(_focusRootTaxId);
+      if (focusChildren.isNotEmpty) {
+        _expandedIds.add(_focusRootTaxId);
+      }
     }
+    _pruneCaches(forceNodePrune: true);
     _invalidateVisibleRows();
     notifyListeners();
   }
@@ -466,7 +673,7 @@ class TaxonomyController extends ChangeNotifier {
 
     final keep = <int>{};
     for (final node in lineage) {
-      if (node.taxId != taxId) {
+      if (node.taxId != taxId && _expandedIds.contains(node.taxId)) {
         keep.add(node.taxId);
       }
     }
@@ -486,13 +693,14 @@ class TaxonomyController extends ChangeNotifier {
     }
 
     keepExpandedSubtree(taxId);
-    if (_nodeCache.containsKey(_focusRootTaxId)) {
+    if (_expandedIds.contains(_focusRootTaxId)) {
       keep.add(_focusRootTaxId);
     }
     _expandedIds
       ..clear()
       ..addAll(keep);
     _invalidateVisibleRows();
+    _pruneCachesIfNeeded();
     notifyListeners();
   }
 
@@ -502,6 +710,15 @@ class TaxonomyController extends ChangeNotifier {
 
     final node = _nodeCache[taxId] ?? repo.getNode(taxId);
     if (node == null) return;
+    _nodeCache[taxId] = node;
+
+    final children = _getOrLoadChildren(taxId);
+    if (children.isEmpty) {
+      _childrenCache[taxId] = const [];
+      _invalidateVisibleRows();
+      notifyListeners();
+      return;
+    }
 
     final lineage = repo.getLineage(taxId);
     for (final ancestor in lineage) {
@@ -519,20 +736,7 @@ class TaxonomyController extends ChangeNotifier {
       );
     }
 
-    if (canExpandNode(node)) {
-      _expandedIds.add(taxId);
-      if (!_childrenCache.containsKey(taxId)) {
-        final children = repo.getChildren(
-          taxId,
-          hideNonSpecific: _hideNonSpecific,
-          hideSubspecies: _hideSubspecies,
-        );
-        _childrenCache[taxId] = children;
-        for (final c in children) {
-          _nodeCache[c.taxId] = c;
-        }
-      }
-    }
+    _expandedIds.add(taxId);
 
     final currentSelected = _selectedTaxId;
     var selectedInsideFocus = false;
@@ -558,6 +762,7 @@ class TaxonomyController extends ChangeNotifier {
     }
 
     _invalidateVisibleRows();
+    _pruneCachesIfNeeded();
     notifyListeners();
   }
 
@@ -572,23 +777,16 @@ class TaxonomyController extends ChangeNotifier {
         final root = _nodeCache[1] ?? repo.getNode(1);
         if (root != null) {
           _nodeCache[1] = root;
-          if (canExpandNode(root)) {
+          final children = _getOrLoadChildren(1);
+          if (children.isNotEmpty) {
             _expandedIds.add(1);
-            if (!_childrenCache.containsKey(1)) {
-              final children = repo.getChildren(
-                1,
-                hideNonSpecific: _hideNonSpecific,
-                hideSubspecies: _hideSubspecies,
-              );
-              _childrenCache[1] = children;
-              for (final c in children) {
-                _nodeCache[c.taxId] = c;
-              }
-            }
+          } else {
+            _expandedIds.remove(1);
           }
         }
       }
       _invalidateVisibleRows();
+      _pruneCachesIfNeeded();
       notifyListeners();
       return;
     }
@@ -606,12 +804,17 @@ class TaxonomyController extends ChangeNotifier {
     if (existingIndex >= 0) {
       _bookmarks.removeAt(existingIndex);
     } else {
-      final resolvedCommonName =
+      String? resolvedCommonName =
           (commonName != null && commonName.trim().isNotEmpty)
               ? commonName.trim()
-              : (_selectedDetails?.node.taxId == node.taxId
-                    ? findPrimaryCommonName(_selectedDetails!.names)
-                    : null);
+              : null;
+      if (resolvedCommonName == null) {
+        if (_selectedDetails?.node.taxId == node.taxId) {
+          resolvedCommonName = findPrimaryCommonName(_selectedDetails!.names);
+        } else {
+          resolvedCommonName = _repo?.getPrimaryCommonName(node.taxId);
+        }
+      }
       _bookmarks.insert(
         0,
         SavedTaxon(
@@ -747,15 +950,19 @@ class TaxonomyController extends ChangeNotifier {
     bool recordRecent = true,
     bool debounceRecord = false,
   }) {
-    _selectionRecordTimer?.cancel();
     final repo = _repo;
     if (repo == null) return;
-    _selectedTaxId = taxId;
-    _selectedDetails = repo.getTaxonDetails(
+    final details = repo.getTaxonDetails(
       taxId,
       hideNonSpecific: _hideNonSpecific,
       hideSubspecies: _hideSubspecies,
     );
+    if (details == null) return;
+
+    _selectionRecordTimer?.cancel();
+    _nodeCache[details.node.taxId] = details.node;
+    _selectedTaxId = taxId;
+    _selectedDetails = details;
     if (debounceRecord) {
       if (recordHistory || recordRecent) {
         _selectionRecordTimer = Timer(
@@ -776,10 +983,11 @@ class TaxonomyController extends ChangeNotifier {
       if (recordHistory) {
         _pushHistory(taxId);
       }
-      if (recordRecent && _selectedDetails != null) {
-        _recordRecent(_selectedDetails!);
+      if (recordRecent) {
+        _recordRecent(details);
       }
     }
+    _pruneCachesIfNeeded();
     notifyListeners();
   }
 
@@ -792,57 +1000,94 @@ class TaxonomyController extends ChangeNotifier {
     );
   }
 
+  bool _clearSearchState() {
+    final hadActiveTimer = _searchDebounce?.isActive ?? false;
+    _searchDebounce?.cancel();
+    final changed = hadActiveTimer ||
+        _isSearching ||
+        _query.isNotEmpty ||
+        _searchResults.isNotEmpty;
+    _searchSeq++;
+    _isSearching = false;
+    _query = '';
+    _searchResults = const [];
+    return changed;
+  }
+
   void _revealTaxonInternal(
     int taxId, {
     required bool recordHistory,
     required bool clearSearch,
     required bool recordRecent,
   }) {
-    _selectionRecordTimer?.cancel();
     final repo = _repo;
-    if (repo == null) return;
+    if (repo == null) {
+      if (clearSearch && _clearSearchState()) {
+        notifyListeners();
+      }
+      return;
+    }
 
-    final lineage = repo.getLineage(taxId);
+    final details = repo.getTaxonDetails(
+      taxId,
+      hideNonSpecific: _hideNonSpecific,
+      hideSubspecies: _hideSubspecies,
+    );
+    if (details == null) {
+      if (clearSearch && _clearSearchState()) {
+        notifyListeners();
+      }
+      return;
+    }
+
+    _selectionRecordTimer?.cancel();
+    final lineage = details.lineage;
     if (_focusRootTaxId != 1 &&
         !lineage.any((n) => n.taxId == _focusRootTaxId)) {
       _focusRootTaxId = 1;
       _focusRootLineage = const [];
     }
-    for (final ancestor in lineage) {
+
+    _nodeCache[details.node.taxId] = details.node;
+    for (final node in lineage) {
+      _nodeCache[node.taxId] = node;
+    }
+
+    for (int i = 0; i < lineage.length - 1; i++) {
+      final ancestor = lineage[i];
+      final nextNode = lineage[i + 1];
       _nodeCache[ancestor.taxId] = ancestor;
-      if (ancestor.taxId != taxId && canExpandNode(ancestor)) {
-        _expandedIds.add(ancestor.taxId);
-        if (!_childrenCache.containsKey(ancestor.taxId)) {
-          final children = repo.getChildren(
-            ancestor.taxId,
-            hideNonSpecific: _hideNonSpecific,
-            hideSubspecies: _hideSubspecies,
-          );
-          _childrenCache[ancestor.taxId] = children;
-          for (final c in children) {
-            _nodeCache[c.taxId] = c;
-          }
-        }
+      _nodeCache[nextNode.taxId] = nextNode;
+      _expandedIds.add(ancestor.taxId);
+
+      final existingChildren = _getOrLoadChildren(ancestor.taxId);
+      if (!existingChildren.any((c) => c.taxId == nextNode.taxId)) {
+        final merged = <TaxonNode>[...existingChildren, nextNode]
+          ..sort((a, b) {
+            final cmp = a.scientificName
+                .toLowerCase()
+                .compareTo(b.scientificName.toLowerCase());
+            if (cmp != 0) return cmp;
+            return a.taxId.compareTo(b.taxId);
+          });
+        _childrenCache[ancestor.taxId] = List<TaxonNode>.unmodifiable(merged);
       }
     }
+
     _invalidateVisibleRows();
 
     _selectedTaxId = taxId;
-    _selectedDetails = repo.getTaxonDetails(
-      taxId,
-      hideNonSpecific: _hideNonSpecific,
-      hideSubspecies: _hideSubspecies,
-    );
+    _selectedDetails = details;
     if (recordHistory) {
       _pushHistory(taxId);
     }
     if (recordRecent) {
-      _recordRecent(_selectedDetails);
+      _recordRecent(details);
     }
     if (clearSearch) {
-      _query = '';
-      _searchResults = const [];
+      _clearSearchState();
     }
+    _pruneCachesIfNeeded();
     notifyListeners();
   }
 
@@ -905,15 +1150,41 @@ class TaxonomyController extends ChangeNotifier {
         },
         onBeforeSwap: () async {
           await _searchWorker.close();
-          _repo?.close();
+          final r = _repo;
           _repo = null;
+          r?.close();
         },
       );
 
-      _repo = TaxonomyRepository.openFile(dbPath);
-      _status = _repo!.getStatus();
+      final opened = TaxonomyRepository.openFile(dbPath);
+      final openedStatus = opened.getStatus();
+      if (!openedStatus.exists || openedStatus.nodeCount == 0) {
+        opened.close();
+        throw StateError('Built database is missing or empty.');
+      }
+      _repo = opened;
+      _status = openedStatus;
       _loadInitialTree();
       await _searchWorker.start(dbPath);
+      if (_isDisposed) {
+        await _searchWorker.close();
+        final r = _repo;
+        _repo = null;
+        r?.close();
+        return const SyncResult(
+          outcome: SyncOutcome.failed,
+          message: 'Controller disposed during sync.',
+        );
+      }
+
+      if (_query.trim().isNotEmpty) {
+        await _runSearch();
+      } else {
+        _searchDebounce?.cancel();
+        _searchSeq++;
+        _isSearching = false;
+        _searchResults = const [];
+      }
 
       return SyncResult(
         outcome: SyncOutcome.updated,
@@ -923,10 +1194,39 @@ class TaxonomyController extends ChangeNotifier {
       );
     } catch (e) {
       _syncError = _formatSyncError(e);
-      if (_repo == null && File(dbPath).existsSync()) {
-        _repo = TaxonomyRepository.openFile(dbPath);
-        _status = _repo!.getStatus();
-        await _searchWorker.start(dbPath);
+      if (_repo == null && !_isDisposed && File(dbPath).existsSync()) {
+        TaxonomyRepository? reopened;
+        try {
+          reopened = TaxonomyRepository.openFile(dbPath);
+          final reopenedStatus = reopened.getStatus();
+          if (!reopenedStatus.exists || reopenedStatus.nodeCount == 0) {
+            reopened.close();
+            reopened = null;
+          } else {
+            _repo = reopened;
+            _status = reopenedStatus;
+            if (_nodeCache.isEmpty) {
+              _loadInitialTree();
+            }
+            await _searchWorker.start(dbPath);
+            if (_isDisposed) {
+              await _searchWorker.close();
+              final r = _repo;
+              _repo = null;
+              r?.close();
+            }
+          }
+        } catch (_) {
+          try {
+            reopened?.close();
+          } catch (_) {}
+          _repo = null;
+        }
+      }
+      if (_repo == null) {
+        await _searchWorker.close();
+        _status = DatabaseStatus(exists: false, dbPath: dbPath);
+        _resetDatabaseState();
       }
       return SyncResult(
         outcome: SyncOutcome.failed,
@@ -968,8 +1268,10 @@ class TaxonomyController extends ChangeNotifier {
     _isDisposed = true;
     _searchDebounce?.cancel();
     _selectionRecordTimer?.cancel();
-    _searchWorker.close();
-    _repo?.close();
+    unawaited(_searchWorker.close());
+    final r = _repo;
+    _repo = null;
+    r?.close();
     _syncService.dispose();
     super.dispose();
   }

@@ -9,6 +9,7 @@ import '../services/kitten_taxon_speech_service.dart';
 import '../services/macos_platform_bridge.dart';
 import '../services/taxon_speech_service.dart';
 import '../state/taxonomy_controller.dart';
+import '../utils/clipboard_helper.dart';
 import '../utils/external_links.dart';
 import '../utils/platform_shortcuts.dart';
 
@@ -29,7 +30,7 @@ Future<void> showFilterSheet({
         builder: (context, _) {
           final theme = Theme.of(context);
           final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
-          return Padding(
+          return SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(16, 0, 16, bottomInset + 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -201,6 +202,12 @@ class _DatabaseAndVoiceSheetBody extends StatefulWidget {
 
 class _DatabaseAndVoiceSheetBodyState
     extends State<_DatabaseAndVoiceSheetBody> {
+  static const Set<String> _kSupportedVoiceSegmentIds = {
+    'kitten-nano-en-v0_8-fp32',
+    'kitten-nano-en-v0_8-int8',
+  };
+
+  late Listenable _mergedListenable;
   int? _voiceCacheBytes;
   bool _loadingVoiceSize = false;
   bool _busyVoiceAction = false;
@@ -210,7 +217,26 @@ class _DatabaseAndVoiceSheetBodyState
   @override
   void initState() {
     super.initState();
-    _refreshVoiceCacheSize();
+    _mergedListenable = Listenable.merge([
+      widget.controller,
+      widget.speechService,
+    ]);
+    unawaited(_refreshVoiceCacheSize());
+  }
+
+  @override
+  void didUpdateWidget(covariant _DatabaseAndVoiceSheetBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.speechService != widget.speechService) {
+      _mergedListenable = Listenable.merge([
+        widget.controller,
+        widget.speechService,
+      ]);
+      if (oldWidget.speechService != widget.speechService) {
+        unawaited(_refreshVoiceCacheSize());
+      }
+    }
   }
 
   @override
@@ -220,49 +246,114 @@ class _DatabaseAndVoiceSheetBodyState
   }
 
   Future<void> _refreshVoiceCacheSize() async {
+    if (!mounted) return;
     final speech = widget.speechService;
     if (speech is! KittenTaxonSpeechService) return;
     setState(() => _loadingVoiceSize = true);
     try {
       final bytes = await speech.getCachedModelSizeBytes();
-      if (mounted) {
-        setState(() {
-          _voiceCacheBytes = bytes;
-          _loadingVoiceSize = false;
-        });
-      }
+      if (!mounted) return;
+      setState(() {
+        _voiceCacheBytes = bytes;
+        _loadingVoiceSize = false;
+      });
     } catch (_) {
-      if (mounted) {
-        setState(() => _loadingVoiceSize = false);
-      }
+      if (!mounted) return;
+      setState(() => _loadingVoiceSize = false);
     }
   }
 
   Future<void> _selectVoiceModel(KittenModelSpec spec) async {
+    if (!mounted) return;
     final speech = widget.speechService;
     if (speech is! KittenTaxonSpeechService) return;
     setState(() => _busyVoiceAction = true);
     try {
       await speech.switchModelSpec(spec);
+      if (!mounted) return;
       widget.controller.setPreferredVoiceModelId(spec.id);
-      await _refreshVoiceCacheSize();
+    } catch (e) {
+      if (mounted) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger != null && messenger.mounted) {
+          messenger
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(content: Text('Could not switch voice model: $e')),
+            );
+        }
+      }
     } finally {
       if (mounted) {
-        setState(() => _busyVoiceAction = false);
+        await _refreshVoiceCacheSize();
+        if (mounted) {
+          setState(() => _busyVoiceAction = false);
+        }
       }
     }
   }
 
   Future<void> _clearVoiceCache() async {
+    if (!mounted) return;
     final speech = widget.speechService;
     if (speech is! KittenTaxonSpeechService) return;
     setState(() => _busyVoiceAction = true);
     try {
       await speech.clearCachedModel();
-      await _refreshVoiceCacheSize();
+      if (!mounted) return;
+    } catch (e) {
+      if (mounted) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger != null && messenger.mounted) {
+          messenger
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(content: Text('Could not clear voice cache: $e')),
+            );
+        }
+      }
     } finally {
       if (mounted) {
-        setState(() => _busyVoiceAction = false);
+        await _refreshVoiceCacheSize();
+        if (mounted) {
+          setState(() => _busyVoiceAction = false);
+        }
+      }
+    }
+  }
+
+  Future<void> _handleTestVoice() async {
+    if (!mounted) return;
+    final speech = widget.speechService;
+    if (speech.isSpeaking || speech.isPreparing) {
+      await speech.stop();
+      if (!mounted) return;
+      await _refreshVoiceCacheSize();
+      return;
+    }
+
+    Object? thrownError;
+    try {
+      await speech.speakScientificName('Homo sapiens');
+    } catch (e) {
+      thrownError = e;
+    }
+    if (!mounted) return;
+    await _refreshVoiceCacheSize();
+    if (!mounted) return;
+
+    final lastErr = speech.lastError;
+    final errorMsg = thrownError != null
+        ? '$thrownError'
+        : (lastErr != null && lastErr.isNotEmpty ? lastErr : null);
+    if (errorMsg != null) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger != null && messenger.mounted) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text('Could not play test voice: $errorMsg')),
+          );
       }
     }
   }
@@ -310,7 +401,7 @@ class _DatabaseAndVoiceSheetBodyState
         speech is KittenTaxonSpeechService ? speech : null;
 
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: _mergedListenable,
       builder: (context, _) {
         final status = widget.controller.status;
         final isCompactDb = widget.controller.isCompactDatabase;
@@ -425,8 +516,13 @@ class _DatabaseAndVoiceSheetBodyState
                                     : null,
                               ),
                               onPressed: () {
-                                Clipboard.setData(ClipboardData(text: dbPath))
-                                    .catchError((_) {});
+                                unawaited(
+                                  copyTextWithSnackBar(
+                                    context,
+                                    dbPath,
+                                    'Copied database path',
+                                  ),
+                                );
                                 _copiedDbPathTimer?.cancel();
                                 setState(() => _copiedDbPath = true);
                                 _copiedDbPathTimer = Timer(
@@ -576,6 +672,7 @@ class _DatabaseAndVoiceSheetBodyState
                         ),
                         const SizedBox(height: 12),
                         SegmentedButton<String>(
+                          emptySelectionAllowed: true,
                           segments: const [
                             ButtonSegment(
                               value: 'kitten-nano-en-v0_8-fp32',
@@ -586,16 +683,22 @@ class _DatabaseAndVoiceSheetBodyState
                               label: Text('Nano int8 (~30 MB)'),
                             ),
                           ],
-                          selected: {kittenSpeech.modelSpec.id},
+                          selected: {
+                            if (_kSupportedVoiceSegmentIds.contains(
+                              kittenSpeech.modelSpec.id,
+                            ))
+                              kittenSpeech.modelSpec.id,
+                          },
                           onSelectionChanged: _busyVoiceAction
                               ? null
                               : (sel) {
+                                  if (sel.isEmpty) return;
                                   final id = sel.first;
                                   final spec = id ==
                                           KittenModelCatalog.nanoV08Int8.id
                                       ? KittenModelCatalog.nanoV08Int8
                                       : KittenModelCatalog.nanoV08Fp32;
-                                  _selectVoiceModel(spec);
+                                  unawaited(_selectVoiceModel(spec));
                                 },
                         ),
                         const SizedBox(height: 10),
@@ -604,20 +707,37 @@ class _DatabaseAndVoiceSheetBodyState
                           runSpacing: 8,
                           children: [
                             OutlinedButton.icon(
+                              key: const ValueKey('settings_test_voice_button'),
                               onPressed: _busyVoiceAction
                                   ? null
-                                  : () => widget.speechService
-                                      .speakScientificName('Homo sapiens'),
-                              icon: const Icon(
-                                Icons.volume_up_outlined,
-                                size: 18,
+                                  : () => unawaited(_handleTestVoice()),
+                              icon: kittenSpeech.isPreparing
+                                  ? SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        value: kittenSpeech.preparationProgress,
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : Icon(
+                                      kittenSpeech.isSpeaking
+                                          ? Icons.stop_circle_outlined
+                                          : Icons.volume_up_outlined,
+                                      size: 18,
+                                    ),
+                              label: Text(
+                                kittenSpeech.isPreparing ||
+                                        kittenSpeech.isSpeaking
+                                    ? 'Stop'
+                                    : 'Test Voice',
                               ),
-                              label: const Text('Test Voice'),
                             ),
                             if (_voiceCacheBytes != null)
                               OutlinedButton.icon(
-                                onPressed:
-                                    _busyVoiceAction ? null : _clearVoiceCache,
+                                onPressed: _busyVoiceAction
+                                    ? null
+                                    : () => unawaited(_clearVoiceCache()),
                                 icon: const Icon(
                                   Icons.delete_outline_rounded,
                                   size: 18,
@@ -626,6 +746,20 @@ class _DatabaseAndVoiceSheetBodyState
                               ),
                           ],
                         ),
+                        if (kittenSpeech.isPreparing) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            kittenSpeech.statusMessage ??
+                                'Preparing natural voice...',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          LinearProgressIndicator(
+                            value: kittenSpeech.preparationProgress,
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -864,29 +998,24 @@ Future<void> showTaxonDesktopContextMenu({
     case 'bookmark':
       onToggleBookmark();
     case 'copy_name':
-      Clipboard.setData(ClipboardData(text: taxon.scientificName))
-          .catchError((_) {});
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text('Copied "${taxon.scientificName}"')),
-        );
+      await copyTextWithSnackBar(
+        context,
+        taxon.scientificName,
+        'Copied "${taxon.scientificName}"',
+      );
     case 'copy_taxid':
-      Clipboard.setData(ClipboardData(text: '${taxon.taxId}'))
-          .catchError((_) {});
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text('Copied TaxID ${taxon.taxId}')),
-        );
+      await copyTextWithSnackBar(
+        context,
+        '${taxon.taxId}',
+        'Copied TaxID ${taxon.taxId}',
+      );
     case 'copy_lineage':
       if (lineageText != null) {
-        Clipboard.setData(ClipboardData(text: lineageText)).catchError((_) {});
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            const SnackBar(content: Text('Copied full lineage')),
-          );
+        await copyTextWithSnackBar(
+          context,
+          lineageText,
+          'Copied full lineage',
+        );
       }
     case 'google':
       onSearchGoogle();
@@ -1029,16 +1158,14 @@ Future<void> showTaxonQuickActionsSheet({
               title: const Text('Copy scientific name'),
               onTap: () {
                 Navigator.of(sheetContext).pop();
-                Clipboard.setData(ClipboardData(text: taxon.scientificName))
-                    .catchError((_) {});
-                HapticFeedback.selectionClick();
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(
-                      content: Text('Copied "${taxon.scientificName}"'),
-                    ),
-                  );
+                unawaited(
+                  copyTextWithSnackBar(
+                    context,
+                    taxon.scientificName,
+                    'Copied "${taxon.scientificName}"',
+                    haptic: true,
+                  ),
+                );
               },
             ),
             ListTile(
@@ -1046,14 +1173,14 @@ Future<void> showTaxonQuickActionsSheet({
               title: const Text('Copy TaxID'),
               onTap: () {
                 Navigator.of(sheetContext).pop();
-                Clipboard.setData(ClipboardData(text: '${taxon.taxId}'))
-                    .catchError((_) {});
-                HapticFeedback.selectionClick();
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(content: Text('Copied TaxID ${taxon.taxId}')),
-                  );
+                unawaited(
+                  copyTextWithSnackBar(
+                    context,
+                    '${taxon.taxId}',
+                    'Copied TaxID ${taxon.taxId}',
+                    haptic: true,
+                  ),
+                );
               },
             ),
             const Divider(height: 1),

@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 
 import '../services/kitten_model_manager.dart';
@@ -12,7 +11,7 @@ import '../utils/taxon_pronunciation.dart';
 import '../utils/wav_encoder.dart';
 
 /// Maximum IPA token/rune length accepted by KittenTTS models.
-const int kKittenMaxTokenCount = 380;
+const int kKittenMaxTokenCount = kMaxKittenIpaRunes;
 
 /// Human-readable speaker labels corresponding to KittenTTS speaker IDs `0..7`.
 const List<String> kKittenSpeakerLabels = [
@@ -119,74 +118,6 @@ class ModelLabState {
   }
 }
 
-class _LabAudioPlayersWavPlayer implements WavAudioPlayer {
-  AudioPlayer? _player;
-  StreamSubscription<void>? _completeSubscription;
-  VoidCallback? _onComplete;
-  bool _isDisposed = false;
-
-  AudioPlayer _ensurePlayer() {
-    final existing = _player;
-    if (existing != null) {
-      return existing;
-    }
-    final player = AudioPlayer();
-    _player = player;
-    _completeSubscription = player.onPlayerComplete.listen((_) {
-      if (!_isDisposed) {
-        _onComplete?.call();
-      }
-    });
-    return player;
-  }
-
-  @override
-  void setCompletionHandler(VoidCallback callback) {
-    _onComplete = callback;
-  }
-
-  @override
-  Future<void> playWavBytes(Uint8List wavBytes) async {
-    if (_isDisposed) return;
-    final player = _ensurePlayer();
-    await player.play(BytesSource(wavBytes, mimeType: 'audio/wav'));
-  }
-
-  @override
-  Future<void> stop() async {
-    final player = _player;
-    if (player == null) return;
-    await player.stop();
-  }
-
-  @override
-  Future<void> dispose() async {
-    if (_isDisposed) return;
-    _isDisposed = true;
-    _onComplete = null;
-
-    final sub = _completeSubscription;
-    _completeSubscription = null;
-    if (sub != null) {
-      try {
-        await sub.cancel();
-      } catch (_) {
-        // Best-effort subscription cleanup.
-      }
-    }
-
-    final player = _player;
-    _player = null;
-    if (player != null) {
-      try {
-        await player.dispose();
-      } catch (_) {
-        // Best-effort player disposal.
-      }
-    }
-  }
-}
-
 /// Controller for the standalone PhyloSurf KittenTTS Validation Lab.
 class TtsLabController extends ChangeNotifier {
   TtsLabController({
@@ -203,7 +134,7 @@ class TtsLabController extends ChangeNotifier {
            ((spec) =>
                KittenModelManager(spec: spec, cleanupObsoleteModels: false)),
        _synthesizer = synthesizer ?? KittenTtsWorker(),
-       _audioPlayer = audioPlayer ?? _LabAudioPlayersWavPlayer(),
+       _audioPlayer = audioPlayer ?? AudioPlayersWavPlayer(),
        _osFallbackService = osFallbackService ?? FlutterTtsTaxonSpeechService(),
        _ownsOsFallbackService = osFallbackService == null {
     for (final spec in _models) {
@@ -231,9 +162,23 @@ class TtsLabController extends ChangeNotifier {
   int _speakerId = kDefaultKittenSpeakerId;
   double _speed = kDefaultKittenSpeechSpeed;
 
+  String? _cachedAutoIpaInput;
+  String _cachedAutoIpa = '';
+  String? _cachedFallbackInput;
+  String _cachedFallbackText = '';
+  bool? _cachedEffectiveUseCustom;
+  String? _cachedEffectiveSource;
+  String _cachedEffectiveIpa = '';
+  List<int> _cachedEffectiveCodepoints = const <int>[];
+  String? _cachedInvalidCustomSource;
+  List<String> _cachedInvalidCustomChars = const <String>[];
+
   String? _activeModelId;
   String? _loadedModelId;
+  String? _startingModelId;
+  Future<void>? _inFlightStart;
   int _playSeq = 0;
+  int _playingAudioSeq = 0;
   bool _isDisposed = false;
 
   List<KittenModelSpec> get models => _models;
@@ -244,42 +189,80 @@ class TtsLabController extends ChangeNotifier {
   int get speakerId => _speakerId;
   double get speed => _speed;
 
-  String get autoIpa => phonemizeScientificNameToKittenIpa(_inputText);
-
-  String get fallbackText => formatScientificNameForAnglicizedTts(_inputText);
-
-  String get effectiveIpa {
-    if (!_useCustomIpa) {
-      return autoIpa;
+  String get autoIpa {
+    if (_cachedAutoIpaInput != _inputText) {
+      _cachedAutoIpaInput = _inputText;
+      _cachedAutoIpa = phonemizeScientificNameToKittenIpa(_inputText);
     }
+    return _cachedAutoIpa;
+  }
+
+  String get fallbackText {
+    if (_cachedFallbackInput != _inputText) {
+      _cachedFallbackInput = _inputText;
+      _cachedFallbackText = formatScientificNameForAnglicizedTts(_inputText);
+    }
+    return _cachedFallbackText;
+  }
+
+  void _ensureEffectiveIpaCached() {
+    final source = _useCustomIpa ? _customIpa : autoIpa;
+    if (_cachedEffectiveUseCustom == _useCustomIpa &&
+        _cachedEffectiveSource == source) {
+      return;
+    }
+    _cachedEffectiveUseCustom = _useCustomIpa;
+    _cachedEffectiveSource = source;
+
+    if (!_useCustomIpa) {
+      _cachedEffectiveIpa = source;
+      _cachedEffectiveCodepoints = List<int>.unmodifiable(source.runes);
+      return;
+    }
+
     final normalized = normalizeKittenIpaAffricates(_customIpa);
     final validRunes = normalized.runes
         .where(kKittenValidTokenCodepoints.contains)
         .toList(growable: false);
     final trimmed = String.fromCharCodes(validRunes).trim();
     final trimmedRunes = trimmed.runes.toList(growable: false);
-    if (trimmedRunes.length <= kKittenMaxTokenCount) {
-      return trimmed;
+    if (trimmedRunes.length <= kMaxKittenIpaRunes) {
+      _cachedEffectiveIpa = trimmed;
+      _cachedEffectiveCodepoints = List<int>.unmodifiable(trimmedRunes);
+      return;
     }
-    return String.fromCharCodes(
-      trimmedRunes.take(kKittenMaxTokenCount),
+    final capped = String.fromCharCodes(
+      trimmedRunes.take(kMaxKittenIpaRunes),
     ).trim();
+    _cachedEffectiveIpa = capped;
+    _cachedEffectiveCodepoints = List<int>.unmodifiable(capped.runes);
   }
 
-  List<int> get effectiveCodepoints =>
-      effectiveIpa.runes.toList(growable: false);
+  String get effectiveIpa {
+    _ensureEffectiveIpaCached();
+    return _cachedEffectiveIpa;
+  }
+
+  List<int> get effectiveCodepoints {
+    _ensureEffectiveIpaCached();
+    return _cachedEffectiveCodepoints;
+  }
 
   List<String> get invalidCustomIpaChars {
     if (!_useCustomIpa) {
       return const <String>[];
     }
-    final invalid = <String>{};
-    for (final rune in _customIpa.runes) {
-      if (!kKittenValidTokenCodepoints.contains(rune)) {
-        invalid.add(String.fromCharCode(rune));
+    if (_cachedInvalidCustomSource != _customIpa) {
+      _cachedInvalidCustomSource = _customIpa;
+      final invalid = <String>{};
+      for (final rune in _customIpa.runes) {
+        if (!kKittenValidTokenCodepoints.contains(rune)) {
+          invalid.add(String.fromCharCode(rune));
+        }
       }
+      _cachedInvalidCustomChars = List<String>.unmodifiable(invalid);
     }
-    return invalid.toList(growable: false);
+    return _cachedInvalidCustomChars;
   }
 
   bool get isOsSpeaking => _osFallbackService.isSpeaking;
@@ -287,6 +270,7 @@ class TtsLabController extends ChangeNotifier {
   String? get activeModelId => _activeModelId;
 
   bool get isAnyPlaying =>
+      _activeModelId != null ||
       isOsSpeaking ||
       _states.values.any((state) => state.isPlaying || state.isSynthesizing);
 
@@ -430,12 +414,21 @@ class TtsLabController extends ChangeNotifier {
       if (_isDisposed) return;
     }
 
-    if (_loadedModelId == spec.id) {
+    if (_loadedModelId == spec.id ||
+        _startingModelId == spec.id ||
+        _inFlightStart != null) {
+      final pendingStart = _inFlightStart;
       _loadedModelId = null;
+      _startingModelId = null;
       try {
         await _synthesizer.close();
       } catch (_) {
         // Best-effort worker close before deleting model files.
+      }
+      if (pendingStart != null) {
+        try {
+          await pendingStart;
+        } catch (_) {}
       }
       if (_isDisposed) return;
     }
@@ -465,7 +458,7 @@ class TtsLabController extends ChangeNotifier {
     if (_isDisposed) return false;
 
     final ipa = effectiveIpa;
-    final codepoints = ipa.runes.toList(growable: false);
+    final codepoints = effectiveCodepoints;
     if (codepoints.isEmpty) {
       _updateState(
         spec.id,
@@ -561,20 +554,47 @@ class TtsLabController extends ChangeNotifier {
         ),
       );
 
-      if (!_synthesizer.isRunning || _loadedModelId != spec.id) {
-        if (_synthesizer.isRunning) {
+      if (!_synthesizer.isRunning ||
+          _loadedModelId != spec.id ||
+          _startingModelId != null) {
+        if (_synthesizer.isRunning ||
+            _loadedModelId != null ||
+            _inFlightStart != null) {
+          final pendingStart = _inFlightStart;
+          _loadedModelId = null;
+          _startingModelId = null;
           try {
             await _synthesizer.close();
           } catch (_) {
             // Best-effort close before switching models.
           }
-          _loadedModelId = null;
+          if (pendingStart != null) {
+            try {
+              await pendingStart;
+            } catch (_) {}
+          }
           if (_isDisposed || seq != _playSeq) {
             return false;
           }
         }
-        await _synthesizer.start(paths);
+
+        _startingModelId = spec.id;
+        final startFuture = _synthesizer.start(paths);
+        _inFlightStart = startFuture;
+        try {
+          await startFuture;
+        } finally {
+          if (identical(_inFlightStart, startFuture)) {
+            _inFlightStart = null;
+          }
+          if (_startingModelId == spec.id) {
+            _startingModelId = null;
+          }
+        }
         if (_isDisposed || seq != _playSeq) {
+          if (_synthesizer.isRunning) {
+            _loadedModelId = spec.id;
+          }
           return false;
         }
         _loadedModelId = spec.id;
@@ -632,6 +652,7 @@ class TtsLabController extends ChangeNotifier {
             )
           : encodeFloat32SamplesToWav(processedSamples, audio.sampleRate);
 
+      _playingAudioSeq = seq;
       _updateState(
         spec.id,
         (s) => s.copyWith(
@@ -649,16 +670,34 @@ class TtsLabController extends ChangeNotifier {
 
       await _audioPlayer.playWavBytes(wavBytes);
       if (_isDisposed || seq != _playSeq) {
+        try {
+          await _audioPlayer.stop();
+        } catch (_) {}
         return false;
       }
       return true;
     } catch (e) {
       if (_isDisposed) return false;
       if (seq != _playSeq) {
+        if (_activeModelId != spec.id && stateFor(spec.id).isDownloading) {
+          _updateState(
+            spec.id,
+            (s) => s.copyWith(
+              isDownloading: false,
+              downloadProgress: null,
+              isSynthesizing: false,
+              statusMessage: null,
+              lastError: '$e',
+            ),
+          );
+        }
         return false;
       }
       if (_activeModelId == spec.id) {
         _activeModelId = null;
+      }
+      if (_playingAudioSeq == seq) {
+        _playingAudioSeq = 0;
       }
       _updateState(
         spec.id,
@@ -691,14 +730,25 @@ class TtsLabController extends ChangeNotifier {
     }
 
     try {
-      return await _osFallbackService.speakScientificName(_inputText);
+      final ok = await _osFallbackService.speakScientificName(_inputText);
+      if (_isDisposed || seq != _playSeq) {
+        try {
+          await _osFallbackService.stop();
+        } catch (_) {}
+        return false;
+      }
+      return ok;
     } catch (_) {
       return false;
     }
   }
 
   Future<void> _stopPlaybackInternal({required bool notify}) async {
+    final seqAtStop = _playSeq;
     _activeModelId = null;
+    _playingAudioSeq = 0;
+    _synthesizer.cancelPending();
+
     for (final entry in _states.entries.toList()) {
       final state = entry.value;
       if (state.isPlaying || state.isSynthesizing) {
@@ -707,6 +757,28 @@ class TtsLabController extends ChangeNotifier {
           isSynthesizing: false,
           statusMessage: state.isDownloading ? state.statusMessage : null,
         );
+      } else if (!state.isDownloading && state.statusMessage != null) {
+        _states[entry.key] = state.copyWith(statusMessage: null);
+      }
+    }
+
+    if (notify) {
+      _safeNotifyListeners();
+    }
+
+    final pendingStart = _inFlightStart;
+    if (pendingStart != null || _startingModelId != null) {
+      _loadedModelId = null;
+      _startingModelId = null;
+      try {
+        await _synthesizer.close();
+      } catch (_) {
+        // Best-effort close when stopping mid-startup.
+      }
+      if (pendingStart != null) {
+        try {
+          await pendingStart;
+        } catch (_) {}
       }
     }
 
@@ -716,34 +788,40 @@ class TtsLabController extends ChangeNotifier {
       // Best-effort audio player stop.
     }
 
+    if (_isDisposed || seqAtStop != _playSeq) {
+      return;
+    }
+
     try {
       await _osFallbackService.stop();
     } catch (_) {
       // Best-effort OS fallback stop.
     }
-
-    if (notify) {
-      _safeNotifyListeners();
-    }
   }
 
   void _handleAudioComplete() {
     if (_isDisposed) return;
-    var changed = false;
+    if (_playingAudioSeq != _playSeq) {
+      return;
+    }
     final activeId = _activeModelId;
     if (activeId != null) {
       final current = _states[activeId];
-      if (current != null && current.isPlaying) {
-        _states[activeId] = current.copyWith(isPlaying: false);
+      if (current == null || !current.isPlaying) {
+        return;
       }
+      _states[activeId] = current.copyWith(isPlaying: false);
       _activeModelId = null;
-      changed = true;
-    } else {
-      for (final entry in _states.entries.toList()) {
-        if (entry.value.isPlaying) {
-          _states[entry.key] = entry.value.copyWith(isPlaying: false);
-          changed = true;
-        }
+      _playingAudioSeq = 0;
+      _safeNotifyListeners();
+      return;
+    }
+
+    var changed = false;
+    for (final entry in _states.entries.toList()) {
+      if (entry.value.isPlaying) {
+        _states[entry.key] = entry.value.copyWith(isPlaying: false);
+        changed = true;
       }
     }
     if (changed) {
@@ -775,7 +853,15 @@ class TtsLabController extends ChangeNotifier {
     if (_isDisposed) return;
     _isDisposed = true;
     _playSeq++;
+    _playingAudioSeq = 0;
     _activeModelId = null;
+    _loadedModelId = null;
+    _startingModelId = null;
+    _inFlightStart = null;
+
+    try {
+      _synthesizer.cancelPending();
+    } catch (_) {}
 
     _osFallbackService.removeListener(_handleOsFallbackChanged);
     if (_ownsOsFallbackService) {

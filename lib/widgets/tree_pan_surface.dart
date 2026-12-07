@@ -43,11 +43,13 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   Drag? _mouseHorizontalDrag;
   Drag? _trackpadVerticalDrag;
   Drag? _trackpadHorizontalDrag;
+  int? _trackpadPointer;
   VelocityTracker? _trackpadVelocityTracker;
   Offset _trackpadStartGlobalPosition = Offset.zero;
   bool _trackpadHasMoved = false;
   bool _isMousePanning = false;
   bool _isSpaceHeld = false;
+  late final AppLifecycleListener _lifecycleListener;
 
   bool get _isMac => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
@@ -55,14 +57,49 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_handleHardwareKey);
+    _lifecycleListener = AppLifecycleListener(
+      onInactive: _handleWindowBlur,
+      onHide: _handleWindowBlur,
+      onPause: _handleWindowBlur,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant TreePanSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final leftDesktop = !widget.isDesktop && oldWidget.isDesktop;
+    final controllersChanged =
+        widget.verticalController != oldWidget.verticalController ||
+        widget.horizontalController != oldWidget.horizontalController;
+    if (leftDesktop || controllersChanged) {
+      _cancelMouseDrags();
+      _cancelTrackpadDrags();
+      _isMousePanning = false;
+      _isSpaceHeld = false;
+    }
   }
 
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     _cancelMouseDrags();
     _cancelTrackpadDrags();
     super.dispose();
+  }
+
+  void _handleWindowBlur() {
+    _cancelMouseDrags();
+    _cancelTrackpadDrags();
+    if (mounted && (_isMousePanning || _isSpaceHeld)) {
+      setState(() {
+        _isMousePanning = false;
+        _isSpaceHeld = false;
+      });
+    } else {
+      _isMousePanning = false;
+      _isSpaceHeld = false;
+    }
   }
 
   bool _isEditableTextFocused() {
@@ -74,15 +111,21 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   }
 
   bool _handleHardwareKey(KeyEvent event) {
-    if (!widget.isDesktop) return false;
     if (event.logicalKey != LogicalKeyboardKey.space) return false;
+    if (event is KeyUpEvent) {
+      if (_isSpaceHeld) {
+        if (mounted) {
+          setState(() => _isSpaceHeld = false);
+        } else {
+          _isSpaceHeld = false;
+        }
+      }
+      return false;
+    }
+    if (!widget.isDesktop) return false;
     if (event is KeyDownEvent) {
       if (!_isSpaceHeld && !_isEditableTextFocused()) {
         setState(() => _isSpaceHeld = true);
-      }
-    } else if (event is KeyUpEvent) {
-      if (_isSpaceHeld) {
-        setState(() => _isSpaceHeld = false);
       }
     }
     return false;
@@ -96,6 +139,7 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   }
 
   void _cancelTrackpadDrags() {
+    _trackpadPointer = null;
     _trackpadVerticalDrag?.cancel();
     _trackpadVerticalDrag = null;
     _trackpadHorizontalDrag?.cancel();
@@ -190,6 +234,10 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   }
 
   void _handleTrackpadStart(PointerPanZoomStartEvent event) {
+    if (_trackpadPointer != null && _trackpadPointer != event.pointer) {
+      _cancelTrackpadDrags();
+    }
+    _trackpadPointer = event.pointer;
     // Defer actually starting ScrollPosition drags until the first non-zero
     // panDelta so pure pinch/rotate gestures never interrupt active momentum.
     _trackpadHasMoved = false;
@@ -226,6 +274,7 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   }
 
   void _handleTrackpadUpdate(PointerPanZoomUpdateEvent event) {
+    if (event.pointer != _trackpadPointer) return;
     final delta = event.panDelta;
     if (delta == Offset.zero) {
       return;
@@ -258,6 +307,8 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
   }
 
   void _handleTrackpadEnd(PointerPanZoomEndEvent event) {
+    if (event.pointer != _trackpadPointer) return;
+    _trackpadPointer = null;
     final wasMoving = _trackpadHasMoved;
     final velocity = wasMoving
         ? (_trackpadVelocityTracker?.getVelocity() ?? Velocity.zero)
@@ -285,6 +336,22 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
         primaryVelocity: vx,
       ),
     );
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.pointer == _trackpadPointer) {
+      _cancelTrackpadDrags();
+    }
+    if (_isMousePanning ||
+        _mouseVerticalDrag != null ||
+        _mouseHorizontalDrag != null) {
+      _cancelMouseDrags();
+      if (mounted && _isMousePanning) {
+        setState(() => _isMousePanning = false);
+      } else {
+        _isMousePanning = false;
+      }
+    }
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
@@ -356,8 +423,17 @@ class _TreePanSurfaceState extends State<TreePanSurface> {
       onPointerPanZoomStart: _handleTrackpadStart,
       onPointerPanZoomUpdate: _handleTrackpadUpdate,
       onPointerPanZoomEnd: _handleTrackpadEnd,
+      onPointerCancel: _handlePointerCancel,
       child: MouseRegion(
         cursor: cursor,
+        onEnter: (_) {
+          if (_isSpaceHeld &&
+              !HardwareKeyboard.instance.logicalKeysPressed.contains(
+                LogicalKeyboardKey.space,
+              )) {
+            setState(() => _isSpaceHeld = false);
+          }
+        },
         child: RawGestureDetector(
           behavior: HitTestBehavior.translucent,
           gestures: <Type, GestureRecognizerFactory>{

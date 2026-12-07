@@ -10,6 +10,13 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
 
+## What's New in v1.4.0
+- **Data Sync Reliability & SQLite Hardening**: Switched NCBI taxdump updates to an atomic backup-and-restore database swap with worker handle ordering and isolate crash monitoring, added connect/chunk timeouts, `Content-Length` truncation checks, 1 MB disk-backpressure flushing, corrupt/empty database auto-recovery, malformed-UTF-8 tolerance, and much faster parent-delta `compactImport` pruning.
+- **Direct TaxID Search & Search Accuracy Upgrades**: Added O(1) numeric NCBI TaxID lookup (`9606`, `taxid:9606`, `#9606`, `2`), fixed depth-2+ infraspecific filtering in Stage 1 SQL while eliminating redundant ancestor CTE storms, improved 4-letter and multi-word species typo matching, surfaced bracketed genera (`[Candida] glabrata`) and multi-word common names (`domestic cat`) reliably, and hardened background `SearchWorker` lifecycle and query coalescing.
+- **Tree, Inspector & Popover Performance & Polish**: Eliminated whole-page rebuilds during tree scrolling and split-pane resizing, stabilized the sticky ancestor bar overlay and subtree-scoped depth guides, virtualized desktop search popover rows and single-column inspector children (`SliverPrototypeExtentList`), fixed filtered bridge-ancestor reveal (`incertae sedis` / `unclassified`), Android Back-button handling, landscape filter-sheet scrolling, Settings voice-test/dispose safety, and `TreePanSurface` drag/blur cleanup.
+- **Neural TTS & Phonemizer Hardening**: Fixed `KittenTtsWorker` startup/close races, added queued synthesis cancellation (`cancelPending()`), streaming `.tar.bz2` extraction with macOS AppleDouble filtering, download timeouts and cancellation guards, 0 Hz idle audio polling with rotating temp-file cleanup, and phonemizer fixes for viral/strain acronyms, Roman numerals, NFD/Latin Extended-A diacritics, word-final `oe`/`ee`, and vowelless codes (`BCG`, `TMV`, `RSV`).
+- **Deterministic Android Release Signing, Split APKs & Platform Hygiene**: Added persistent Android release signing and `--split-per-abi` APKs (~21 MB vs 138 MB), standardized Android and macOS app identifiers to `io.github.erikkr93.phylosurf` *(first-time migration from `v1.3.0` installs side-by-side; future `v1.4.x+` Android releases upgrade in place)*, added macOS `Window → Main Window` (`⌘N`) reopen support, hardened Windows packaging scripts and Inno Setup upgrade cleanup, and added CI native build checks and tag-version validation.
+
 ## What's New in v1.3.0
 - **Major UI Overhaul Across Android, Windows, and macOS**:
   - **Android**: Edge-to-edge UI, adaptive & monochrome icons, Android 12+ splash screen, swipeable Inspector bottom sheet, persistent bookmarks & recents, haptics, native sharing, and sync wake-lock.
@@ -35,7 +42,9 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 Prebuilt release binaries are published on the **GitHub Releases** page:
 - **Windows (x64)**: `PhyloSurf-<version>-Windows-x64-Setup.exe` (installer) or `PhyloSurf-<version>-Windows-x64-Portable.zip` (portable)
 - **macOS**: `PhyloSurf-<version>-macOS.zip`
-- **Android**: `PhyloSurf-<version>-Android.apk`
+- **Android**: `PhyloSurf-<version>-Android-arm64-v8a.apk` (recommended for modern 64-bit Android devices), `PhyloSurf-<version>-Android-armeabi-v7a.apk` (older 32-bit ARM devices), or `PhyloSurf-<version>-Android-x86_64.apk` (64-bit x86_64 devices/emulators)
+
+> **macOS first-launch note (Gatekeeper):** Because prebuilt macOS releases are ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS may block `PhyloSurf.app` on first launch. To open it, move `PhyloSurf.app` to `/Applications`, try opening it once, then go to **System Settings → Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/PhyloSurf.app` in Terminal).
 
 ## Development
 
@@ -64,9 +73,9 @@ flutter run
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Rebuild
   ```
-- **Android APK**:
+- **Android APKs (split per ABI)**:
   ```bash
-  flutter build apk --release -t lib/main.dart
+  flutter build apk --release --split-per-abi -t lib/main.dart
   ```
 - **macOS App** *(requires macOS)*:
   ```bash

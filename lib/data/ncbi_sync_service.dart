@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -12,6 +13,8 @@ import 'taxonomy_database.dart';
 
 const String defaultNcbiTaxdumpUrl =
     'https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/new_taxdump/new_taxdump.tar.gz';
+
+const int _ioFlushThresholdBytes = 1024 * 1024;
 
 class UpdateCheckResult {
   const UpdateCheckResult({
@@ -31,25 +34,34 @@ class NcbiSyncService {
   NcbiSyncService({
     this.taxdumpUrl = defaultNcbiTaxdumpUrl,
     http.Client? httpClient,
+    this.connectTimeout = const Duration(seconds: 20),
+    this.chunkTimeout = const Duration(seconds: 30),
+    this._isolateEntryPoint,
   }) : _client = httpClient ?? http.Client();
 
   final String taxdumpUrl;
   final http.Client _client;
+  final Duration connectTimeout;
+  final Duration chunkTimeout;
+  final void Function(IsolateBuildArgs args)? _isolateEntryPoint;
 
   void dispose() => _client.close();
 
   Future<UpdateCheckResult> checkForUpdate(DatabaseStatus current) async {
-    final res = await _client.head(Uri.parse(taxdumpUrl));
-    if (res.statusCode < 200 || res.statusCode >= 400) {
+    final uri = Uri.parse(taxdumpUrl);
+    final res = await _client.head(uri).timeout(connectTimeout);
+    if (res.statusCode < 200 || res.statusCode >= 300) {
       throw HttpException(
         'HTTP ${res.statusCode} checking NCBI taxonomy update',
-        uri: Uri.parse(taxdumpUrl),
+        uri: uri,
       );
     }
 
-    final remoteEtag = res.headers['etag'];
-    final remoteLastMod = res.headers['last-modified'];
-    final contentLength = int.tryParse(res.headers['content-length'] ?? '');
+    final remoteEtag = _headerValue(res.headers, 'etag');
+    final remoteLastMod = _headerValue(res.headers, 'last-modified');
+    final contentLength = int.tryParse(
+      _headerValue(res.headers, 'content-length') ?? '',
+    );
 
     var updateAvailable = !current.exists || current.nodeCount == 0;
     if (!updateAvailable) {
@@ -71,7 +83,7 @@ class NcbiSyncService {
   }
 
   /// Downloads `new_taxdump.tar.gz`, extracts `nodes.dmp` and `names.dmp`
-  /// in a background isolate, builds `taxonomy_staging.db`, and atomically
+  /// in a background isolate, builds `taxonomy.db.staging`, and atomically
   /// swaps it into [dbPath].
   Future<({int nodeCount, int nameCount})> downloadAndBuildDatabase({
     required String dbPath,
@@ -99,17 +111,25 @@ class NcbiSyncService {
         ),
       );
 
-      final request = http.Request('GET', Uri.parse(taxdumpUrl));
-      final response = await _client.send(request);
+      final uri = Uri.parse(taxdumpUrl);
+      final request = http.Request('GET', uri);
+      final response = await _client.send(request).timeout(connectTimeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        await response.stream
+            .timeout(chunkTimeout)
+            .drain<void>()
+            .catchError((_) {});
         throw HttpException(
           'Failed to download taxdump (HTTP ${response.statusCode})',
-          uri: Uri.parse(taxdumpUrl),
+          uri: uri,
         );
       }
 
-      final totalBytes = response.contentLength;
+      final totalBytes =
+          response.contentLength ??
+          int.tryParse(_headerValue(response.headers, 'content-length') ?? '');
       var receivedBytes = 0;
+      var unflushedBytes = 0;
       final throttleWatch = Stopwatch()..start();
       var emittedFirstChunk = false;
       var lastEmittedBytes = -1;
@@ -136,10 +156,16 @@ class NcbiSyncService {
 
       final sink = tarGzFile.openWrite();
       try {
-        await for (final chunk in response.stream) {
+        await for (final chunk in response.stream.timeout(chunkTimeout)) {
           sink.add(chunk);
           receivedBytes += chunk.length;
-          final isFinalChunk = totalBytes != null &&
+          unflushedBytes += chunk.length;
+          if (unflushedBytes >= _ioFlushThresholdBytes) {
+            await sink.flush();
+            unflushedBytes = 0;
+          }
+          final isFinalChunk =
+              totalBytes != null &&
               totalBytes > 0 &&
               receivedBytes >= totalBytes;
           if (!emittedFirstChunk ||
@@ -152,32 +178,65 @@ class NcbiSyncService {
         if (receivedBytes > 0 && lastEmittedBytes != receivedBytes) {
           emitDownloadProgress();
         }
+        if (unflushedBytes > 0) {
+          await sink.flush();
+          unflushedBytes = 0;
+        }
       } finally {
         await sink.close();
       }
 
+      if (totalBytes != null && totalBytes > 0 && receivedBytes < totalBytes) {
+        throw HttpException(
+          'Incomplete taxdump download ($receivedBytes / $totalBytes bytes)',
+          uri: uri,
+        );
+      }
+
+      final resolvedEtag = _headerValue(response.headers, 'etag') ?? etag;
+      final resolvedLastModified =
+          _headerValue(response.headers, 'last-modified') ?? lastModified;
       final metadata = <String, String>{
-        'etag': ?etag,
-        'last_modified': ?lastModified,
+        'etag': ?resolvedEtag,
+        'last_modified': ?resolvedLastModified,
       };
 
-      final result = await _runBuildInIsolate(
+      final result = await runBuildInIsolate(
         tarGzPath: tarGzFile.path,
         workDirPath: workDir.path,
         stagingDbPath: stagingDbPath,
         compactImport: compactImport,
         metadata: metadata,
         onProgress: onProgress,
+        isolateEntryPoint: _isolateEntryPoint,
       );
 
       await onBeforeSwap?.call();
 
+      await _deleteSidecarFiles(dbPath);
+
       final targetFile = File(dbPath);
       final stagingFile = File(stagingDbPath);
+      final backupPath = '$dbPath.bak';
       if (targetFile.existsSync()) {
-        await targetFile.delete();
+        await targetFile.rename(backupPath);
       }
-      await stagingFile.rename(dbPath);
+
+      try {
+        await stagingFile.rename(dbPath);
+      } catch (_) {
+        final backupFile = File(backupPath);
+        if (backupFile.existsSync() && !File(dbPath).existsSync()) {
+          try {
+            await backupFile.rename(dbPath);
+          } catch (_) {}
+        }
+        rethrow;
+      }
+
+      try {
+        await _deleteFileIfExists(backupPath);
+      } catch (_) {}
 
       onProgress(
         IngestProgress(
@@ -190,65 +249,54 @@ class NcbiSyncService {
 
       return result;
     } finally {
-      if (File(stagingDbPath).existsSync()) {
+      for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+        final f = File('$stagingDbPath$suffix');
         try {
-          File(stagingDbPath).deleteSync();
+          if (await f.exists()) {
+            await f.delete();
+          }
         } catch (_) {}
       }
-      if (workDir.existsSync()) {
-        try {
-          workDir.deleteSync(recursive: true);
-        } catch (_) {}
-      }
+      try {
+        if (await workDir.exists()) {
+          await workDir.delete(recursive: true);
+        }
+      } catch (_) {}
     }
   }
 }
 
-Future<({int nodeCount, int nameCount})> _runBuildInIsolate({
-  required String tarGzPath,
-  required String workDirPath,
-  required String stagingDbPath,
-  required bool compactImport,
-  required Map<String, String> metadata,
-  required void Function(IngestProgress progress) onProgress,
-}) async {
-  final receivePort = ReceivePort();
-  final completer = Completer<({int nodeCount, int nameCount})>();
-
-  receivePort.listen((message) {
-    if (message is IngestProgress) {
-      onProgress(message);
-    } else if (message is Map && message['type'] == 'done') {
-      completer.complete((
-        nodeCount: message['nodeCount'] as int,
-        nameCount: message['nameCount'] as int,
-      ));
-      receivePort.close();
-    } else if (message is Map && message['type'] == 'error') {
-      completer.completeError(
-        StateError(message['error'] as String),
-      );
-      receivePort.close();
+String? _headerValue(Map<String, String> headers, String lowerCaseName) {
+  final direct = headers[lowerCaseName];
+  if (direct != null) return direct;
+  for (final entry in headers.entries) {
+    if (entry.key.toLowerCase() == lowerCaseName) {
+      return entry.value;
     }
-  });
-
-  await Isolate.spawn<_IsolateArgs>(
-    _buildDatabaseIsolateMain,
-    _IsolateArgs(
-      sendPort: receivePort.sendPort,
-      tarGzPath: tarGzPath,
-      workDirPath: workDirPath,
-      stagingDbPath: stagingDbPath,
-      compactImport: compactImport,
-      metadata: metadata,
-    ),
-  );
-
-  return completer.future;
+  }
+  return null;
 }
 
-class _IsolateArgs {
-  const _IsolateArgs({
+Future<void> _deleteFileIfExists(String path) async {
+  final file = File(path);
+  try {
+    if (await file.exists()) {
+      await file.delete();
+    }
+  } on FileSystemException {
+    if (await file.exists()) rethrow;
+  }
+}
+
+Future<void> _deleteSidecarFiles(String dbPath) async {
+  for (final suffix in const ['-wal', '-shm', '-journal', '.bak']) {
+    await _deleteFileIfExists('$dbPath$suffix');
+  }
+}
+
+@visibleForTesting
+class IsolateBuildArgs {
+  const IsolateBuildArgs({
     required this.sendPort,
     required this.tarGzPath,
     required this.workDirPath,
@@ -265,7 +313,97 @@ class _IsolateArgs {
   final Map<String, String> metadata;
 }
 
-Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
+@visibleForTesting
+Future<({int nodeCount, int nameCount})> runBuildInIsolate({
+  required String tarGzPath,
+  required String workDirPath,
+  required String stagingDbPath,
+  required bool compactImport,
+  required Map<String, String> metadata,
+  required void Function(IngestProgress progress) onProgress,
+  void Function(IsolateBuildArgs args)? isolateEntryPoint,
+}) async {
+  final receivePort = ReceivePort();
+  final errorPort = ReceivePort();
+  final exitPort = ReceivePort();
+  final completer = Completer<({int nodeCount, int nameCount})>();
+  final exitCompleter = Completer<void>();
+
+  receivePort.listen((message) {
+    if (message is IngestProgress) {
+      onProgress(message);
+    } else if (message is Map && message['type'] == 'done') {
+      if (!completer.isCompleted) {
+        completer.complete((
+          nodeCount: message['nodeCount'] as int,
+          nameCount: message['nameCount'] as int,
+        ));
+      }
+    } else if (message is Map && message['type'] == 'error') {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError(message['error'] as String),
+        );
+      }
+    }
+  });
+
+  errorPort.listen((dynamic errorData) {
+    final description = errorData is List && errorData.isNotEmpty
+        ? '${errorData.first}'
+        : '$errorData';
+    if (!completer.isCompleted) {
+      completer.completeError(
+        StateError('Database build isolate crashed: $description'),
+      );
+    }
+  });
+
+  exitPort.listen((_) {
+    if (!exitCompleter.isCompleted) {
+      exitCompleter.complete();
+    }
+    Timer.run(() {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Database build isolate exited before completing.'),
+        );
+      }
+    });
+  });
+
+  try {
+    final isolate = await Isolate.spawn<IsolateBuildArgs>(
+      isolateEntryPoint ?? _buildDatabaseIsolateMain,
+      IsolateBuildArgs(
+        sendPort: receivePort.sendPort,
+        tarGzPath: tarGzPath,
+        workDirPath: workDirPath,
+        stagingDbPath: stagingDbPath,
+        compactImport: compactImport,
+        metadata: metadata,
+      ),
+      onError: errorPort.sendPort,
+      onExit: exitPort.sendPort,
+    );
+
+    try {
+      final result = await completer.future;
+      await exitCompleter.future;
+      return result;
+    } catch (_) {
+      isolate.kill(priority: Isolate.immediate);
+      await exitCompleter.future;
+      rethrow;
+    }
+  } finally {
+    receivePort.close();
+    errorPort.close();
+    exitPort.close();
+  }
+}
+
+Future<void> _buildDatabaseIsolateMain(IsolateBuildArgs args) async {
   try {
     args.sendPort.send(
       const IngestProgress(
@@ -287,11 +425,15 @@ Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
       throw StateError('Archive did not contain nodes.dmp and names.dmp');
     }
 
-    if (File(args.stagingDbPath).existsSync()) {
-      File(args.stagingDbPath).deleteSync();
+    for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+      final existing = File('${args.stagingDbPath}$suffix');
+      if (await existing.exists()) {
+        await existing.delete();
+      }
     }
 
     final db = sqlite3.open(args.stagingDbPath);
+    var closed = false;
     try {
       final counts = await TaxonomyRepository.populateFromFiles(
         db: db,
@@ -310,13 +452,17 @@ Future<void> _buildDatabaseIsolateMain(_IsolateArgs args) async {
           );
         },
       );
+      db.close();
+      closed = true;
       args.sendPort.send({
         'type': 'done',
         'nodeCount': counts.nodeCount,
         'nameCount': counts.nameCount,
       });
     } finally {
-      db.close();
+      if (!closed) {
+        db.close();
+      }
     }
   } catch (e) {
     args.sendPort.send({
@@ -346,87 +492,148 @@ Future<Map<String, File>> extractDmpFilesFromTarGz({
   required Directory outputDir,
   required Set<String> targetNames,
 }) async {
+  if (targetNames.isEmpty) {
+    return <String, File>{};
+  }
+  if (!outputDir.existsSync()) {
+    outputDir.createSync(recursive: true);
+  }
+
   final found = <String, File>{};
   final headerBuf = BytesBuilder(copy: false);
 
-  String? currentName;
+  String? currentEntryName;
+  String? currentTargetName;
+  File? currentOutFile;
   int remainingBytes = 0;
   int paddingBytes = 0;
+  int unflushedBytes = 0;
   IOSink? currentSink;
 
   Future<void> closeCurrentSink() async {
-    if (currentSink != null) {
-      await currentSink!.flush();
-      await currentSink!.close();
-      currentSink = null;
+    final sink = currentSink;
+    currentSink = null;
+    unflushedBytes = 0;
+    if (sink != null) {
+      try {
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
     }
   }
 
   final stream = tarGzFile.openRead().transform(gzip.decoder);
-  await for (final rawChunk in stream) {
-    final chunk = rawChunk is Uint8List ? rawChunk : Uint8List.fromList(rawChunk);
-    var offset = 0;
+  try {
+    await for (final rawChunk in stream) {
+      final chunk = rawChunk is Uint8List
+          ? rawChunk
+          : Uint8List.fromList(rawChunk);
+      var offset = 0;
 
-    while (offset < chunk.length) {
-      if (remainingBytes > 0) {
-        final toTake = remainingBytes < (chunk.length - offset)
-            ? remainingBytes
-            : (chunk.length - offset);
-        if (currentSink != null) {
-          currentSink!.add(Uint8List.sublistView(chunk, offset, offset + toTake));
-        }
-        offset += toTake;
-        remainingBytes -= toTake;
-        if (remainingBytes == 0) {
-          await closeCurrentSink();
-          if (found.length == targetNames.length) {
-            return found;
+      while (offset < chunk.length) {
+        if (remainingBytes > 0) {
+          final toTake = remainingBytes < (chunk.length - offset)
+              ? remainingBytes
+              : (chunk.length - offset);
+          final activeSink = currentSink;
+          if (activeSink != null) {
+            activeSink.add(
+              Uint8List.sublistView(chunk, offset, offset + toTake),
+            );
+            unflushedBytes += toTake;
+            if (unflushedBytes >= _ioFlushThresholdBytes) {
+              await activeSink.flush();
+              unflushedBytes = 0;
+            }
           }
-        }
-        continue;
-      }
-
-      if (paddingBytes > 0) {
-        final toSkip = paddingBytes < (chunk.length - offset)
-            ? paddingBytes
-            : (chunk.length - offset);
-        offset += toSkip;
-        paddingBytes -= toSkip;
-        continue;
-      }
-
-      final needed = 512 - headerBuf.length;
-      final available = chunk.length - offset;
-      final toCopy = needed < available ? needed : available;
-      headerBuf.add(Uint8List.sublistView(chunk, offset, offset + toCopy));
-      offset += toCopy;
-
-      if (headerBuf.length == 512) {
-        final header = headerBuf.takeBytes();
-        if (_isZeroBlock(header)) {
+          offset += toTake;
+          remainingBytes -= toTake;
+          if (remainingBytes == 0) {
+            await closeCurrentSink();
+            if (currentTargetName != null && currentOutFile != null) {
+              found[currentTargetName] = currentOutFile;
+              currentTargetName = null;
+              currentOutFile = null;
+              if (found.length == targetNames.length) {
+                return found;
+              }
+            }
+            currentEntryName = null;
+          }
           continue;
         }
 
-        final rawName = _readCString(header, 0, 100);
-        final baseName = p.basename(rawName);
-        final size = _parseOctal(header, 124, 12);
-        final typeFlag = header[156];
-        final isRegularFile = typeFlag == 0 || typeFlag == 48; // '\0' or '0'
+        if (paddingBytes > 0) {
+          final toSkip = paddingBytes < (chunk.length - offset)
+              ? paddingBytes
+              : (chunk.length - offset);
+          offset += toSkip;
+          paddingBytes -= toSkip;
+          continue;
+        }
 
-        remainingBytes = size;
-        paddingBytes = (512 - (size % 512)) % 512;
-        currentName = baseName;
+        final needed = 512 - headerBuf.length;
+        final available = chunk.length - offset;
+        final toCopy = needed < available ? needed : available;
+        headerBuf.add(Uint8List.sublistView(chunk, offset, offset + toCopy));
+        offset += toCopy;
 
-        if (isRegularFile && targetNames.contains(currentName) && size > 0) {
-          final outFile = File(p.join(outputDir.path, currentName));
-          currentSink = outFile.openWrite();
-          found[currentName] = outFile;
+        if (headerBuf.length == 512) {
+          final header = headerBuf.takeBytes();
+          if (_isZeroBlock(header)) {
+            currentEntryName = null;
+            continue;
+          }
+
+          final rawName = _readCString(header, 0, 100);
+          final baseName = p.basename(rawName);
+          final size = _parseOctal(header, 124, 12);
+          final typeFlag = header[156];
+          final isRegularFile =
+              typeFlag == 0 || typeFlag == 48; // '\0' or '0'
+
+          remainingBytes = size;
+          paddingBytes = (512 - (size % 512)) % 512;
+          currentEntryName = baseName.isEmpty ? rawName : baseName;
+
+          if (isRegularFile &&
+              targetNames.contains(baseName) &&
+              !found.containsKey(baseName)) {
+            final outFile = File(p.join(outputDir.path, baseName));
+            if (size == 0) {
+              await outFile.writeAsBytes(const <int>[], flush: true);
+              found[baseName] = outFile;
+              currentEntryName = null;
+              if (found.length == targetNames.length) {
+                return found;
+              }
+            } else {
+              currentTargetName = baseName;
+              currentOutFile = outFile;
+              currentSink = outFile.openWrite();
+              unflushedBytes = 0;
+            }
+          } else {
+            currentTargetName = null;
+            currentOutFile = null;
+            if (size == 0) {
+              currentEntryName = null;
+            }
+          }
         }
       }
     }
+
+    if (remainingBytes > 0 || paddingBytes > 0 || headerBuf.isNotEmpty) {
+      throw FormatException(
+        'Truncated tar archive while reading ${currentTargetName ?? currentEntryName ?? "header"}',
+      );
+    }
+  } finally {
+    await closeCurrentSink();
   }
 
-  await closeCurrentSink();
   return found;
 }
 

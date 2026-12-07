@@ -1,4 +1,4 @@
-package com.example.ncbi_taxonomy_explorer
+package io.github.erikkr93.phylosurf
 
 import android.content.Intent
 import android.os.Bundle

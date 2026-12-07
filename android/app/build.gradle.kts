@@ -1,11 +1,43 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+
+val releaseStorePath = (keystoreProperties.getProperty("storeFile")
+    ?: System.getenv("ANDROID_KEYSTORE_PATH"))
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+val releaseStoreFile = releaseStorePath?.let { path ->
+    val candidate = file(path)
+    if (candidate.isAbsolute || candidate.exists()) candidate else rootProject.file(path)
+}
+val releaseStorePassword = (keystoreProperties.getProperty("storePassword")
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD"))
+    ?.takeIf { it.isNotEmpty() }
+val releaseKeyAlias = (keystoreProperties.getProperty("keyAlias")
+    ?: System.getenv("ANDROID_KEY_ALIAS"))
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+val releaseKeyPassword = (keystoreProperties.getProperty("keyPassword")
+    ?: System.getenv("ANDROID_KEY_PASSWORD"))
+    ?.takeIf { it.isNotEmpty() }
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStoreFile.exists() &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
 android {
-    namespace = "com.example.ncbi_taxonomy_explorer"
+    namespace = "io.github.erikkr93.phylosurf"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -15,8 +47,7 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.ncbi_taxonomy_explorer"
+        applicationId = "io.github.erikkr93.phylosurf"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
@@ -29,11 +60,44 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                storeType = "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                val isCiReleaseTag = System.getenv("GITHUB_ACTIONS") == "true" &&
+                    (System.getenv("GITHUB_REF") ?: "").startsWith("refs/tags/v")
+                val requestsReleaseTask = gradle.startParameter.taskNames.any {
+                    it.contains("release", ignoreCase = true)
+                }
+                if (isCiReleaseTag && requestsReleaseTask) {
+                    throw GradleException(
+                        "Android release signing is not configured for tag release build. " +
+                            "Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, " +
+                            "ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Actions Secrets."
+                    )
+                }
+                // Fall back to debug signing for local `flutter run --release` and non-tag CI runs.
+                signingConfig = signingConfigs.getByName("debug")
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -53,13 +117,16 @@ tasks.configureEach {
         doLast {
             val outDir = rootProject.layout.buildDirectory.dir("app/outputs/flutter-apk").get().asFile
             if (outDir.exists()) {
-                outDir.listFiles { f -> f.name.startsWith("app-") && f.name.endsWith("-release.apk") }
-                    ?.forEach { src ->
-                        val targetName = src.name
-                            .removePrefix("app-")
-                            .replace("-release.apk", ".apk")
-                        src.copyTo(file("${outDir.path}/phylosurf-$targetName"), overwrite = true)
-                    }
+                outDir.listFiles { f ->
+                    f.name != "app-release.apk" &&
+                        f.name.startsWith("app-") &&
+                        f.name.endsWith("-release.apk")
+                }?.forEach { src ->
+                    val targetName = src.name
+                        .removePrefix("app-")
+                        .replace("-release.apk", ".apk")
+                    src.copyTo(file("${outDir.path}/phylosurf-$targetName"), overwrite = true)
+                }
                 val universal = file("${outDir.path}/app-release.apk")
                 if (universal.exists()) {
                     universal.copyTo(file("${outDir.path}/phylosurf.apk"), overwrite = true)

@@ -107,6 +107,14 @@ class MainFlutterWindow: NSWindow {
       self.performClose(nil)
       result(nil)
 
+    case "showWindow":
+      if self.isMiniaturized {
+        self.deminiaturize(nil)
+      }
+      self.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+      result(nil)
+
     case "setPreventSleep":
       let enabled = (args?["enabled"] as? Bool) ?? false
       if enabled {

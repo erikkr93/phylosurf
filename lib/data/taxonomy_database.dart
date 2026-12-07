@@ -8,8 +8,17 @@ import 'fuzzy_scorer.dart';
 import 'models.dart';
 import 'taxon_filter.dart';
 
+final RegExp _whitespacePattern = RegExp(r'\s+');
+final RegExp _taxIdPrefixPattern = RegExp(
+  r'^(?:taxid\s*:|ncbi\s*:|#)\s*',
+  caseSensitive: false,
+);
+final RegExp _asciiDigitsPattern = RegExp(r'^\d+$');
+
 class TaxonomyRepository {
   TaxonomyRepository(this.db, {this.dbPath = ''});
+
+  static final int _speciesRankOrder = taxonomicRankOrder('species')!;
 
   final Database db;
   final String dbPath;
@@ -77,93 +86,40 @@ class TaxonomyRepository {
     Map<String, String> metadata = const {},
     void Function(IngestProgress progress)? onProgress,
   }) {
-    db.execute('PRAGMA journal_mode = OFF;');
-    db.execute('PRAGMA synchronous = OFF;');
-    db.execute('PRAGMA temp_store = MEMORY;');
+    _beginBulkIngest(db);
+    final session = _BulkIngestSession(db, onProgress);
 
-    createSchema(db);
-
-    var nodeCount = 0;
-    var nameCount = 0;
-
-    db.execute('BEGIN TRANSACTION;');
+    final ({int nodeCount, int nameCount}) counts;
     try {
-      final insertNode = db.prepare(
-        'INSERT OR REPLACE INTO nodes (tax_id, parent_tax_id, rank) VALUES (?, ?, ?);',
-      );
+      final insertNode = session.prepareNodeInsert();
       try {
-        onProgress?.call(
-          const IngestProgress(
-            stage: IngestStage.parsingNodes,
-            message: 'Parsing nodes.dmp...',
-          ),
-        );
         for (final line in nodesLines) {
-          final parsed = parseNodesLine(line);
-          if (parsed == null) continue;
-          insertNode.execute([parsed.taxId, parsed.parentTaxId, parsed.rank]);
-          nodeCount++;
-          if (nodeCount % 250000 == 0) {
-            onProgress?.call(
-              IngestProgress(
-                stage: IngestStage.parsingNodes,
-                message: 'Loaded $nodeCount taxa...',
-              ),
-            );
-          }
+          session.addNodeLine(insertNode, line);
         }
       } finally {
         insertNode.close();
       }
 
-      final insertName = db.prepare(
-        'INSERT INTO names (tax_id, name_txt, name_class) VALUES (?, ?, ?);',
-      );
+      final insertName = session.prepareNameInsert();
       try {
-        onProgress?.call(
-          const IngestProgress(
-            stage: IngestStage.parsingNames,
-            message: 'Parsing names.dmp...',
-          ),
-        );
         for (final line in namesLines) {
-          final parsed = parseNamesLine(line);
-          if (parsed == null) continue;
-          insertName.execute([parsed.taxId, parsed.nameTxt, parsed.nameClass]);
-          nameCount++;
-          if (nameCount % 250000 == 0) {
-            onProgress?.call(
-              IngestProgress(
-                stage: IngestStage.parsingNames,
-                message: 'Loaded $nameCount names...',
-              ),
-            );
-          }
+          session.addNameLine(insertName, line);
         }
       } finally {
         insertName.close();
       }
 
-      final counts = _buildIndexesAndMetadata(
-        db: db,
-        nodeCount: nodeCount,
-        nameCount: nameCount,
+      counts = session.commitWithIndexesAndMetadata(
         compactImport: compactImport,
         metadata: metadata,
-        onProgress: onProgress,
       );
-
-      db.execute('COMMIT;');
-      nodeCount = counts.nodeCount;
-      nameCount = counts.nameCount;
     } catch (_) {
-      db.execute('ROLLBACK;');
+      _rollbackIfActive(db);
       rethrow;
     }
 
     _optimizeAfterPopulate(db, onProgress);
-
-    return (nodeCount: nodeCount, nameCount: nameCount);
+    return counts;
   }
 
   /// Streams [nodesFile] and [namesFile] into [db] with constant memory usage.
@@ -175,101 +131,63 @@ class TaxonomyRepository {
     Map<String, String> metadata = const {},
     void Function(IngestProgress progress)? onProgress,
   }) async {
-    db.execute('PRAGMA journal_mode = OFF;');
-    db.execute('PRAGMA synchronous = OFF;');
-    db.execute('PRAGMA temp_store = MEMORY;');
+    _beginBulkIngest(db);
+    final session = _BulkIngestSession(db, onProgress);
 
-    createSchema(db);
-
-    var nodeCount = 0;
-    var nameCount = 0;
-
-    db.execute('BEGIN TRANSACTION;');
+    final ({int nodeCount, int nameCount}) counts;
     try {
-      final insertNode = db.prepare(
-        'INSERT OR REPLACE INTO nodes (tax_id, parent_tax_id, rank) VALUES (?, ?, ?);',
-      );
+      final insertNode = session.prepareNodeInsert();
       try {
-        onProgress?.call(
-          const IngestProgress(
-            stage: IngestStage.parsingNodes,
-            message: 'Parsing nodes.dmp...',
-          ),
-        );
-        final lines = nodesFile
-            .openRead()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter());
-        await for (final line in lines) {
-          final parsed = parseNodesLine(line);
-          if (parsed == null) continue;
-          insertNode.execute([parsed.taxId, parsed.parentTaxId, parsed.rank]);
-          nodeCount++;
-          if (nodeCount % 250000 == 0) {
-            onProgress?.call(
-              IngestProgress(
-                stage: IngestStage.parsingNodes,
-                message: 'Loaded $nodeCount taxa...',
-              ),
-            );
-          }
+        await for (final line in _readMalformedSafeLines(nodesFile)) {
+          session.addNodeLine(insertNode, line);
         }
       } finally {
         insertNode.close();
       }
 
-      final insertName = db.prepare(
-        'INSERT INTO names (tax_id, name_txt, name_class) VALUES (?, ?, ?);',
-      );
+      final insertName = session.prepareNameInsert();
       try {
-        onProgress?.call(
-          const IngestProgress(
-            stage: IngestStage.parsingNames,
-            message: 'Parsing names.dmp...',
-          ),
-        );
-        final lines = namesFile
-            .openRead()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter());
-        await for (final line in lines) {
-          final parsed = parseNamesLine(line);
-          if (parsed == null) continue;
-          insertName.execute([parsed.taxId, parsed.nameTxt, parsed.nameClass]);
-          nameCount++;
-          if (nameCount % 250000 == 0) {
-            onProgress?.call(
-              IngestProgress(
-                stage: IngestStage.parsingNames,
-                message: 'Loaded $nameCount names...',
-              ),
-            );
-          }
+        await for (final line in _readMalformedSafeLines(namesFile)) {
+          session.addNameLine(insertName, line);
         }
       } finally {
         insertName.close();
       }
 
-      final counts = _buildIndexesAndMetadata(
-        db: db,
-        nodeCount: nodeCount,
-        nameCount: nameCount,
+      counts = session.commitWithIndexesAndMetadata(
         compactImport: compactImport,
         metadata: metadata,
-        onProgress: onProgress,
       );
-
-      db.execute('COMMIT;');
-      nodeCount = counts.nodeCount;
-      nameCount = counts.nameCount;
     } catch (_) {
-      db.execute('ROLLBACK;');
+      _rollbackIfActive(db);
       rethrow;
     }
 
     _optimizeAfterPopulate(db, onProgress);
+    return counts;
+  }
 
-    return (nodeCount: nodeCount, nameCount: nameCount);
+  static void _beginBulkIngest(Database db) {
+    db.execute('PRAGMA journal_mode = OFF;');
+    db.execute('PRAGMA synchronous = OFF;');
+    db.execute('PRAGMA temp_store = MEMORY;');
+    createSchema(db);
+    db.execute('BEGIN TRANSACTION;');
+  }
+
+  static void _rollbackIfActive(Database db) {
+    if (!db.autocommit) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+    }
+  }
+
+  static Stream<String> _readMalformedSafeLines(File file) {
+    return file
+        .openRead()
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter());
   }
 
   static ({int nodeCount, int nameCount}) _buildIndexesAndMetadata({
@@ -312,34 +230,73 @@ class TaxonomyRepository {
           message: 'Pruning non-specific leaf taxa (compact mode)...',
         ),
       );
-      final matchExpr = nonSpecificSqlMatchExpr('scientific_name');
-      // Iteratively remove non-specific leaf nodes so no specific descendants
-      // are ever orphaned.
-      while (true) {
+      final matchExpr = nonSpecificSqlMatchExpr('n.scientific_name');
+      // Pass 1 full-scans `nodes` once to seed non-specific leaves; Pass 2+
+      // only checks distinct parent_tax_id candidates of just-deleted leaves.
+      db.execute('''
+        DROP TABLE IF EXISTS _prune_ids;
+        DROP TABLE IF EXISTS _candidate_ids;
+        CREATE TEMP TABLE _prune_ids(
+          tax_id INTEGER PRIMARY KEY,
+          parent_tax_id INTEGER NOT NULL
+        );
+        CREATE TEMP TABLE _candidate_ids(
+          tax_id INTEGER PRIMARY KEY
+        );
+      ''');
+      try {
         db.execute('''
-          CREATE TEMP TABLE IF NOT EXISTS _prune_ids(tax_id INTEGER PRIMARY KEY);
-          DELETE FROM _prune_ids;
-          INSERT INTO _prune_ids(tax_id)
-          SELECT tax_id FROM nodes
-          WHERE tax_id != 1
+          INSERT INTO _prune_ids(tax_id, parent_tax_id)
+          SELECT n.tax_id, n.parent_tax_id
+          FROM nodes n
+          WHERE n.tax_id != 1
             AND $matchExpr
             AND NOT EXISTS (
-              SELECT 1 FROM nodes c
-              WHERE c.parent_tax_id = nodes.tax_id AND c.tax_id != nodes.tax_id
+              SELECT 1 FROM nodes ch
+              WHERE ch.parent_tax_id = n.tax_id AND ch.tax_id != n.tax_id
             );
         ''');
-        final countRow =
-            db.select('SELECT COUNT(*) AS cnt FROM _prune_ids;').first;
-        if ((countRow['cnt'] as int) == 0) break;
 
-        db.execute(
-          'DELETE FROM names WHERE tax_id IN (SELECT tax_id FROM _prune_ids);',
-        );
-        db.execute(
-          'DELETE FROM nodes WHERE tax_id IN (SELECT tax_id FROM _prune_ids);',
-        );
+        while (true) {
+          final countRow =
+              db.select('SELECT COUNT(*) AS cnt FROM _prune_ids;').first;
+          if ((countRow['cnt'] as int) == 0) break;
+
+          db.execute('''
+            DELETE FROM _candidate_ids;
+            INSERT OR IGNORE INTO _candidate_ids(tax_id)
+            SELECT DISTINCT parent_tax_id
+            FROM _prune_ids
+            WHERE parent_tax_id != 1 AND parent_tax_id != tax_id;
+          ''');
+
+          db.execute(
+            'DELETE FROM names WHERE tax_id IN (SELECT tax_id FROM _prune_ids);',
+          );
+          db.execute(
+            'DELETE FROM nodes WHERE tax_id IN (SELECT tax_id FROM _prune_ids);',
+          );
+
+          db.execute('''
+            DELETE FROM _prune_ids;
+            INSERT INTO _prune_ids(tax_id, parent_tax_id)
+            SELECT n.tax_id, n.parent_tax_id
+            FROM _candidate_ids cand
+            JOIN nodes n ON n.tax_id = cand.tax_id
+            WHERE n.tax_id != 1
+              AND $matchExpr
+              AND NOT EXISTS (
+                SELECT 1 FROM nodes ch
+                WHERE ch.parent_tax_id = n.tax_id AND ch.tax_id != n.tax_id
+              );
+          ''');
+        }
+      } finally {
+        db.execute('''
+          DROP TABLE IF EXISTS _prune_ids;
+          DROP TABLE IF EXISTS _candidate_ids;
+        ''');
       }
-      db.execute('DROP TABLE IF EXISTS _prune_ids;');
 
       finalNodeCount =
           db.select('SELECT COUNT(*) AS cnt FROM nodes;').first['cnt'] as int;
@@ -399,10 +356,6 @@ class TaxonomyRepository {
   }
 
   DatabaseStatus getStatus() {
-    final rows = db.select('SELECT key, value FROM metadata;');
-    final map = <String, String>{
-      for (final r in rows) r['key'] as String: r['value'] as String,
-    };
     final file = dbPath.isNotEmpty ? File(dbPath) : null;
     final fileExists = file?.existsSync() ?? false;
     int? dbSizeBytes;
@@ -413,17 +366,48 @@ class TaxonomyRepository {
         dbSizeBytes = null;
       }
     }
-    return DatabaseStatus(
-      exists: dbPath.isEmpty ? true : fileExists,
-      dbPath: dbPath,
-      nodeCount: int.tryParse(map['node_count'] ?? '') ?? 0,
-      nameCount: int.tryParse(map['name_count'] ?? '') ?? 0,
-      etag: map['etag'],
-      lastModified: map['last_modified'],
-      updatedAt: DateTime.tryParse(map['updated_at'] ?? ''),
-      compactImport: map['compact_import'] == 'true',
-      dbSizeBytes: dbSizeBytes,
-    );
+
+    try {
+      final rows = db.select('SELECT key, value FROM metadata;');
+      final map = <String, String>{
+        for (final r in rows)
+          if (r['key'] is String && r['value'] is String)
+            r['key'] as String: r['value'] as String,
+      };
+      var nodeCount = int.tryParse(map['node_count'] ?? '');
+      if (nodeCount == null) {
+        final countRows = db.select('SELECT COUNT(*) AS cnt FROM nodes;');
+        nodeCount =
+            countRows.isNotEmpty ? (countRows.first['cnt'] as int?) ?? 0 : 0;
+      }
+      return DatabaseStatus(
+        exists: dbPath.isEmpty ? true : fileExists,
+        dbPath: dbPath,
+        nodeCount: nodeCount,
+        nameCount: int.tryParse(map['name_count'] ?? '') ?? 0,
+        etag: map['etag'],
+        lastModified: map['last_modified'],
+        updatedAt: DateTime.tryParse(map['updated_at'] ?? ''),
+        compactImport: map['compact_import'] == 'true',
+        dbSizeBytes: dbSizeBytes,
+      );
+    } on SqliteException {
+      return DatabaseStatus(
+        exists: false,
+        dbPath: dbPath,
+        dbSizeBytes: dbSizeBytes,
+      );
+    }
+  }
+
+  bool _isNodeBelowSpecies(int taxId, String rank) {
+    if (taxId == 1) return false;
+    if (isInfraspecificRank(rank)) return true;
+    final order = taxonomicRankOrder(rank);
+    if (order != null) {
+      return order > _speciesRankOrder;
+    }
+    return hasSpeciesAncestor(taxId);
   }
 
   bool hasSpeciesAncestor(int taxId) {
@@ -460,8 +444,7 @@ class TaxonomyRepository {
       if (parent != null) {
         final parentRank = parent.rank.trim().toLowerCase();
         if (parentRank == 'species' ||
-            isInfraspecificRank(parentRank) ||
-            hasSpeciesAncestor(parentTaxId)) {
+            _isNodeBelowSpecies(parentTaxId, parentRank)) {
           return const [];
         }
       }
@@ -572,6 +555,32 @@ class TaxonomyRepository {
     );
   }
 
+  String? getPrimaryCommonName(int taxId) {
+    final rows = db.select(
+      '''
+      SELECT name_txt, name_class
+      FROM names
+      WHERE tax_id = ?
+        AND LOWER(name_class) IN ('genbank common name', 'common name')
+      ORDER BY name_txt COLLATE NOCASE ASC;
+      ''',
+      [taxId],
+    );
+    String? fallbackCommon;
+    for (final r in rows) {
+      final nameClass = (r['name_class'] as String).trim().toLowerCase();
+      final text = (r['name_txt'] as String).trim();
+      if (text.isEmpty) continue;
+      if (nameClass == 'genbank common name') {
+        return text;
+      }
+      if (nameClass == 'common name' && fallbackCommon == null) {
+        fallbackCommon = text;
+      }
+    }
+    return fallbackCommon;
+  }
+
   List<SearchResult> fuzzySearch(
     String query, {
     NameFilter filter = NameFilter.all,
@@ -580,7 +589,25 @@ class TaxonomyRepository {
     int limit = 40,
   }) {
     final q = query.trim();
-    if (q.isEmpty) return const [];
+    if (q.isEmpty || limit <= 0) return const [];
+
+    SearchResult? directTaxIdHit;
+    final parsedTaxId = _tryParseTaxIdQuery(q);
+    if (parsedTaxId != null) {
+      final node = getNode(parsedTaxId);
+      if (node != null) {
+        directTaxIdHit = SearchResult(
+          taxId: node.taxId,
+          matchedName: node.scientificName.isNotEmpty
+              ? node.scientificName
+              : 'TaxID $parsedTaxId',
+          nameClass: 'scientific name',
+          scientificName: node.scientificName,
+          rank: node.rank,
+          score: 2.0,
+        );
+      }
+    }
 
     final classClause = _filterClause(filter);
     final nonSpecificClause = hideNonSpecific
@@ -594,6 +621,26 @@ class TaxonomyRepository {
             WHERE p.tax_id = nd.parent_tax_id
               AND p.tax_id != nd.tax_id
               AND LOWER(p.rank) = 'species'
+          )
+          AND NOT (
+            LOWER(nd.rank) IN ('no rank', 'clade')
+            AND EXISTS (
+              WITH RECURSIVE anc(tax_id, parent_tax_id, rank, depth) AS (
+                SELECT p0.tax_id, p0.parent_tax_id, p0.rank, 1
+                FROM nodes p0
+                WHERE p0.tax_id = nd.parent_tax_id
+                  AND p0.tax_id != nd.tax_id
+                UNION ALL
+                SELECT p.tax_id, p.parent_tax_id, p.rank, anc.depth + 1
+                FROM nodes p
+                JOIN anc ON p.tax_id = anc.parent_tax_id
+                WHERE p.tax_id != anc.tax_id
+                  AND anc.depth < 16
+              )
+              SELECT 1 FROM anc
+              WHERE LOWER(rank) = 'species'
+              LIMIT 1
+            )
           )
         '''
         : '';
@@ -622,6 +669,32 @@ class TaxonomyRepository {
       for (final r in prefixRows) {
         final id = r['id'] as int;
         candidates[id] = _CandidateRow.fromSql(r);
+      }
+
+      // Also check bracketed genus prefixes (e.g. "[Candida] glabrata") so
+      // NCBI square-bracketed species are never skipped when Stage 1A fills.
+      if (!q.contains(' ') && filter != NameFilter.common) {
+        final bracketBounds = _prefixRangeBounds('[$q');
+        if (bracketBounds != null) {
+          final bracketRows = db.select(
+            '''
+            SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+            FROM names n
+            JOIN nodes nd ON nd.tax_id = n.tax_id
+            WHERE n.name_txt >= ? COLLATE NOCASE
+              AND n.name_txt < ? COLLATE NOCASE
+              $classClause
+              $nonSpecificClause
+              $subspeciesClause
+            LIMIT 40;
+            ''',
+            [bracketBounds.lower, bracketBounds.upper],
+          );
+          for (final r in bracketRows) {
+            final id = r['id'] as int;
+            candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+          }
+        }
       }
 
       // In COLLATE NOCASE B-tree order, ASCII space (' ', 32) sorts before
@@ -691,6 +764,7 @@ class TaxonomyRepository {
             $supragenericClause
             $classClause
             $nonSpecificClause
+            $subspeciesClause
           LIMIT 80;
           ''',
           [bounds.lower, bounds.upper],
@@ -724,32 +798,81 @@ class TaxonomyRepository {
 
     // Stage 1B-0: For single-word queries of 3+ chars, always check exact
     // species-epithet matches (e.g. "coli" -> "Escherichia coli", "sapiens" ->
-    // "Homo sapiens") via FTS5 trigram even when prefix hits already filled
-    // `limit`, so exact matches to the second Latin word of a binomial species
-    // are prioritized ahead of partial-word prefixes.
-    if (q.length >= 3 && !q.contains(' ') && filter != NameFilter.common) {
+    // "Homo sapiens") and multi-word primary common names (e.g. "cat" ->
+    // "domestic cat", "bear" -> "polar bear") via FTS5 trigram even when
+    // prefix hits already filled `limit`.
+    if (q.length >= 3 && !q.contains(' ')) {
       final escaped = q.replaceAll('"', '""');
       final lowerQ = q.toLowerCase();
-      final escapedLike =
-          lowerQ.replaceAll(r'\', r'\\').replaceAll('%', r'\%').replaceAll('_', r'\_');
-      final epithetRows = db.select(
-        '''
-        SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
-        FROM names_fts f
-        JOIN names n ON n.id = f.rowid
-        JOIN nodes nd ON nd.tax_id = n.tax_id
-        WHERE names_fts MATCH ?
-          AND LOWER(nd.rank) = 'species'
-          AND n.name_class = 'scientific name'
-          AND LOWER(n.name_txt) LIKE ? ESCAPE '\\'
-          $nonSpecificClause
-        LIMIT 80;
-        ''',
-        ['" $escaped"', '% $escapedLike'],
-      );
-      for (final r in epithetRows) {
-        final id = r['id'] as int;
-        candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+      final escapedLike = lowerQ
+          .replaceAll(r'\', r'\\')
+          .replaceAll('%', r'\%')
+          .replaceAll('_', r'\_');
+
+      if (filter != NameFilter.common) {
+        final epithetRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names_fts f
+          JOIN names n ON n.id = f.rowid
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE names_fts MATCH ?
+            AND LOWER(nd.rank) = 'species'
+            AND n.name_class = 'scientific name'
+            AND LOWER(n.name_txt) LIKE ? ESCAPE '\\'
+            $nonSpecificClause
+          LIMIT 80;
+          ''',
+          ['" $escaped"', '% $escapedLike'],
+        );
+        for (final r in epithetRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+      }
+
+      if (filter != NameFilter.scientific) {
+        final exactCommonRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names_fts f
+          JOIN names n ON n.id = f.rowid
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE names_fts MATCH ?
+            AND LOWER(n.name_class) IN ('genbank common name', 'common name', 'blast name')
+            AND LOWER(n.name_txt) LIKE ? ESCAPE '\\'
+            $nonSpecificClause
+            $subspeciesClause
+          LIMIT 80;
+          ''',
+          ['" $escaped"', '% $escapedLike'],
+        );
+        for (final r in exactCommonRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+
+        if (exactCommonRows.length < 80) {
+          final remaining = 80 - exactCommonRows.length;
+          final wordCommonRows = db.select(
+            '''
+            SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+            FROM names_fts f
+            JOIN names n ON n.id = f.rowid
+            JOIN nodes nd ON nd.tax_id = n.tax_id
+            WHERE names_fts MATCH ?
+              AND LOWER(n.name_class) IN ('genbank common name', 'common name', 'blast name')
+              $nonSpecificClause
+              $subspeciesClause
+            LIMIT $remaining;
+            ''',
+            ['" $escaped"'],
+          );
+          for (final r in wordCommonRows) {
+            final id = r['id'] as int;
+            candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+          }
+        }
       }
     }
 
@@ -778,11 +901,54 @@ class TaxonomyRepository {
     }
 
     // Stage 1C: Selective typo-tolerant fallback ONLY when prefix + phrase
-    // matches found very few candidates. Uses 2-4 selective chunks (words or
-    // prefix/suffix halves) without full-corpus bm25 sorting.
-    if (q.length >= 4 && candidates.length < 15) {
-      final typoExpr = _buildSelectiveTypoQuery(q);
-      if (typoExpr.isNotEmpty) {
+    // matches found very few candidates. Uses per-word trigram groups (AND
+    // first for multi-word queries, falling back to OR if < 10 matched).
+    if (parsedTaxId == null && q.length >= 4 && candidates.length < 15) {
+      final wordGroups = _buildSelectiveTypoWordGroups(q);
+      if (wordGroups.length >= 2) {
+        final cappedGroups = wordGroups.take(3).toList();
+        final andExpr = cappedGroups.join(' AND ');
+        final andRows = db.select(
+          '''
+          SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+          FROM names_fts f
+          JOIN names n ON n.id = f.rowid
+          JOIN nodes nd ON nd.tax_id = n.tax_id
+          WHERE names_fts MATCH ?
+            $classClause
+            $nonSpecificClause
+            $subspeciesClause
+          LIMIT 200;
+          ''',
+          [andExpr],
+        );
+        for (final r in andRows) {
+          final id = r['id'] as int;
+          candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+        }
+
+        if (andRows.length < 10) {
+          final orExpr = cappedGroups.join(' OR ');
+          final orRows = db.select(
+            '''
+            SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
+            FROM names_fts f
+            JOIN names n ON n.id = f.rowid
+            JOIN nodes nd ON nd.tax_id = n.tax_id
+            WHERE names_fts MATCH ?
+              $classClause
+              $nonSpecificClause
+              $subspeciesClause
+            LIMIT 300;
+            ''',
+            [orExpr],
+          );
+          for (final r in orRows) {
+            final id = r['id'] as int;
+            candidates.putIfAbsent(id, () => _CandidateRow.fromSql(r));
+          }
+        }
+      } else if (wordGroups.length == 1) {
         final typoRows = db.select(
           '''
           SELECT n.id, n.tax_id, n.name_txt, n.name_class, nd.scientific_name, nd.rank
@@ -795,7 +961,7 @@ class TaxonomyRepository {
             $subspeciesClause
           LIMIT 300;
           ''',
-          [typoExpr],
+          [wordGroups.first],
         );
         for (final r in typoRows) {
           final id = r['id'] as int;
@@ -807,11 +973,14 @@ class TaxonomyRepository {
     // Stage 2: Fuzzy re-rank & deduplicate by tax_id.
     final belowSpeciesCache = <int, bool>{};
     final bestByTaxId = <int, SearchResult>{};
+    if (directTaxIdHit != null) {
+      bestByTaxId[directTaxIdHit.taxId] = directTaxIdHit;
+    }
     for (final c in candidates.values) {
       if (hideSubspecies) {
         final below = belowSpeciesCache.putIfAbsent(
           c.taxId,
-          () => isInfraspecificRank(c.rank) || hasSpeciesAncestor(c.taxId),
+          () => _isNodeBelowSpecies(c.taxId, c.rank),
         );
         if (below) continue;
       }
@@ -886,6 +1055,16 @@ class TaxonomyRepository {
     return sorted;
   }
 
+  static int? _tryParseTaxIdQuery(String trimmedQuery) {
+    final stripped = trimmedQuery.replaceFirst(_taxIdPrefixPattern, '').trim();
+    if (stripped.isEmpty || !_asciiDigitsPattern.hasMatch(stripped)) {
+      return null;
+    }
+    final id = int.tryParse(stripped);
+    if (id == null || id <= 0) return null;
+    return id;
+  }
+
   static String _filterClause(NameFilter filter) {
     return switch (filter) {
       NameFilter.all => '',
@@ -906,42 +1085,39 @@ class TaxonomyRepository {
     return (lower: lower, upper: upper);
   }
 
-  static String _buildSelectiveTypoQuery(String query) {
-    final clean = query.trim();
-    if (clean.length < 4) return '';
+  static List<String> _buildSelectiveTypoWordGroups(String query) {
+    final clean = query.replaceAll('"', '').trim();
+    if (clean.length < 4) return const [];
 
-    final chunks = <String>{};
     final words = clean
-        .split(RegExp(r'\s+'))
+        .split(_whitespacePattern)
         .where((w) => w.length >= 3)
         .toList();
 
+    if (words.isEmpty) {
+      if (clean.length == 4) {
+        return ['("${clean.substring(0, 3)}" OR "${clean.substring(1, 4)}")'];
+      }
+      final halfLen = (clean.length ~/ 2).clamp(3, 5);
+      final left = clean.substring(0, halfLen);
+      final right = clean.substring(clean.length - halfLen);
+      return [left == right ? '"$left"' : '("$left" OR "$right")'];
+    }
+
+    final groups = <String>[];
     for (final w in words) {
-      if (w.length >= 4) {
-        chunks.add('"${w.replaceAll('"', '""')}"');
-        if (chunks.length >= 2) break;
+      if (w.length == 3) {
+        groups.add('"$w"');
+      } else if (w.length == 4) {
+        groups.add('("${w.substring(0, 3)}" OR "${w.substring(1, 4)}")');
+      } else {
+        final halfLen = (w.length ~/ 2).clamp(3, 5);
+        final left = w.substring(0, halfLen);
+        final right = w.substring(w.length - halfLen);
+        groups.add(left == right ? '"$left"' : '("$left" OR "$right")');
       }
     }
-
-    // Add prefix and suffix halves of the longest word (or full query) so a
-    // single typo inside a word still matches the uncorrupted half.
-    final target = words.isNotEmpty
-        ? (words..sort((a, b) => b.length.compareTo(a.length))).first
-        : clean;
-    if (target.length >= 5) {
-      final halfLen = (target.length ~/ 2).clamp(3, 5);
-      final left = target.substring(0, halfLen);
-      final right = target.substring(target.length - halfLen);
-      chunks.add('"${left.replaceAll('"', '""')}"');
-      chunks.add('"${right.replaceAll('"', '""')}"');
-    } else if (chunks.isEmpty) {
-      chunks.add('"${clean.substring(0, 3).replaceAll('"', '""')}"');
-      chunks.add(
-        '"${clean.substring(clean.length - 3).replaceAll('"', '""')}"',
-      );
-    }
-
-    return chunks.take(4).join(' OR ');
+    return groups;
   }
 
   static TaxonNode _rowToNode(Row r) {
@@ -952,6 +1128,85 @@ class TaxonomyRepository {
       scientificName: r['scientific_name'] as String,
       childCount: r['child_count'] as int,
     );
+  }
+}
+
+class _BulkIngestSession {
+  _BulkIngestSession(this.db, this.onProgress);
+
+  final Database db;
+  final void Function(IngestProgress progress)? onProgress;
+  var nodeCount = 0;
+  var nameCount = 0;
+
+  PreparedStatement prepareNodeInsert() {
+    onProgress?.call(
+      const IngestProgress(
+        stage: IngestStage.parsingNodes,
+        message: 'Parsing nodes.dmp...',
+      ),
+    );
+    return db.prepare(
+      'INSERT OR REPLACE INTO nodes (tax_id, parent_tax_id, rank) VALUES (?, ?, ?);',
+    );
+  }
+
+  void addNodeLine(PreparedStatement stmt, String line) {
+    final parsed = parseNodesLine(line);
+    if (parsed == null) return;
+    stmt.execute([parsed.taxId, parsed.parentTaxId, parsed.rank]);
+    nodeCount++;
+    if (nodeCount % 250000 == 0) {
+      onProgress?.call(
+        IngestProgress(
+          stage: IngestStage.parsingNodes,
+          message: 'Loaded $nodeCount taxa...',
+        ),
+      );
+    }
+  }
+
+  PreparedStatement prepareNameInsert() {
+    onProgress?.call(
+      const IngestProgress(
+        stage: IngestStage.parsingNames,
+        message: 'Parsing names.dmp...',
+      ),
+    );
+    return db.prepare(
+      'INSERT INTO names (tax_id, name_txt, name_class) VALUES (?, ?, ?);',
+    );
+  }
+
+  void addNameLine(PreparedStatement stmt, String line) {
+    final parsed = parseNamesLine(line);
+    if (parsed == null) return;
+    stmt.execute([parsed.taxId, parsed.nameTxt, parsed.nameClass]);
+    nameCount++;
+    if (nameCount % 250000 == 0) {
+      onProgress?.call(
+        IngestProgress(
+          stage: IngestStage.parsingNames,
+          message: 'Loaded $nameCount names...',
+        ),
+      );
+    }
+  }
+
+  ({int nodeCount, int nameCount}) commitWithIndexesAndMetadata({
+    required bool compactImport,
+    required Map<String, String> metadata,
+  }) {
+    final counts = TaxonomyRepository._buildIndexesAndMetadata(
+      db: db,
+      nodeCount: nodeCount,
+      nameCount: nameCount,
+      compactImport: compactImport,
+      metadata: metadata,
+      onProgress: onProgress,
+    );
+    db.execute('COMMIT;');
+    return counts;
   }
 }
 

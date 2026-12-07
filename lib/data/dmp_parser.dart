@@ -37,8 +37,8 @@ ParsedNode? parseNodesLine(String line) {
 
   var s3 = line.indexOf(_sep, s2 + _sep.length);
   if (s3 < 0) {
-    final end = line.endsWith('\t|') ? line.length - 2 : line.length;
-    s3 = end;
+    final end = line.indexOf('\t|', s2 + _sep.length);
+    s3 = end < 0 ? line.length : end;
   }
   if (s3 < s2 + _sep.length) return null;
 
@@ -48,7 +48,11 @@ ParsedNode? parseNodesLine(String line) {
   if (taxId == null || parentTaxId == null) return null;
 
   final rank = line.substring(s2 + _sep.length, s3).trim();
-  return ParsedNode(taxId: taxId, parentTaxId: parentTaxId, rank: rank);
+  return ParsedNode(
+    taxId: taxId,
+    parentTaxId: parentTaxId,
+    rank: rank.isEmpty ? 'no rank' : rank,
+  );
 }
 
 /// Parses a single line from NCBI `names.dmp`.

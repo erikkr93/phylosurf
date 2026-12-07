@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -26,6 +27,11 @@ class _FakeKittenModelManager extends KittenModelManager {
   int deleteCalls = 0;
   int disposeCalls = 0;
   Object? ensureError;
+  Future<KittenModelPaths> Function(
+    void Function(KittenModelProgress progress)? onProgress,
+  )?
+  onEnsureModelReady;
+  Future<void> Function()? onDeleteCachedModel;
 
   KittenModelPaths get fakePaths => KittenModelPaths(
     directory: '/tmp/tts_lab/${spec.id}',
@@ -44,6 +50,10 @@ class _FakeKittenModelManager extends KittenModelManager {
     void Function(KittenModelProgress progress)? onProgress,
   }) async {
     ensureCalls++;
+    final handler = onEnsureModelReady;
+    if (handler != null) {
+      return handler(onProgress);
+    }
     for (final event in _progressEvents) {
       onProgress?.call(event);
     }
@@ -64,6 +74,10 @@ class _FakeKittenModelManager extends KittenModelManager {
   @override
   Future<void> deleteCachedModel() async {
     deleteCalls++;
+    final hook = onDeleteCachedModel;
+    if (hook != null) {
+      await hook();
+    }
     isDownloaded = false;
   }
 
@@ -95,6 +109,15 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
   final List<KittenModelPaths> startedPaths = <KittenModelPaths>[];
   final List<_RecordedSynthesis> requests = <_RecordedSynthesis>[];
   int closeCalls = 0;
+  int cancelPendingCalls = 0;
+  Future<void> Function(KittenModelPaths paths)? onStart;
+  Future<SynthesizedAudio> Function(
+    List<int> phonemeCodepoints,
+    int sid,
+    double speed,
+  )?
+  onSynthesize;
+  Future<void> Function()? onClose;
 
   static SynthesizedAudio _buildSampleAudio({
     int length = 2400,
@@ -117,6 +140,10 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
   @override
   Future<void> start(KittenModelPaths paths) async {
     startedPaths.add(paths);
+    final hook = onStart;
+    if (hook != null) {
+      await hook(paths);
+    }
     _running = true;
   }
 
@@ -133,13 +160,26 @@ class _FakeKittenSynthesizer implements KittenSynthesizer {
         speed: speed,
       ),
     );
+    final hook = onSynthesize;
+    if (hook != null) {
+      return hook(phonemeCodepoints, sid, speed);
+    }
     return _audio;
+  }
+
+  @override
+  void cancelPending() {
+    cancelPendingCalls++;
   }
 
   @override
   Future<void> close() async {
     closeCalls++;
     _running = false;
+    final hook = onClose;
+    if (hook != null) {
+      await hook();
+    }
   }
 }
 
@@ -552,6 +592,211 @@ void main() {
         );
       },
     );
+
+    test(
+      'failed background download after stop() resets isDownloading and records lastError instead of wedging',
+      () async {
+        final downloadCompleter = Completer<KittenModelPaths>();
+        final downloadStarted = Completer<void>();
+        final spec = KittenModelCatalog.nanoV08Int8;
+
+        final synth = _FakeKittenSynthesizer();
+        final player = _FakeWavAudioPlayer();
+        final osSpeech = _FakeOsSpeechService();
+        final controller = TtsLabController(
+          managerFactory: (s) {
+            final m = _FakeKittenModelManager(spec: s, isDownloaded: false);
+            if (s.id == spec.id) {
+              m.onEnsureModelReady = (onProgress) {
+                onProgress?.call(
+                  const KittenModelProgress(
+                    stage: KittenModelStage.downloading,
+                    message: 'Downloading...',
+                    fraction: 0.3,
+                  ),
+                );
+                if (!downloadStarted.isCompleted) {
+                  downloadStarted.complete();
+                }
+                return downloadCompleter.future;
+              };
+            }
+            return m;
+          },
+          synthesizer: synth,
+          audioPlayer: player,
+          osFallbackService: osSpeech,
+        );
+        addTearDown(() {
+          controller.dispose();
+          osSpeech.dispose();
+        });
+
+        final playFuture = controller.synthesizeAndPlay(spec);
+        await downloadStarted.future;
+
+        // Uncached model Play immediately marks activeModelId & isAnyPlaying.
+        expect(controller.activeModelId, spec.id);
+        expect(controller.isAnyPlaying, isTrue);
+        expect(controller.stateFor(spec.id).isDownloading, isTrue);
+
+        // User stops playback before download finishes (seq != _playSeq).
+        await controller.stop();
+        expect(controller.activeModelId, isNull);
+        expect(controller.isAnyPlaying, isFalse);
+        expect(synth.cancelPendingCalls, greaterThanOrEqualTo(1));
+
+        // Background download now fails: state must reset isDownloading: false!
+        downloadCompleter.completeError(StateError('Connection reset'));
+        expect(await playFuture, isFalse);
+
+        final finalState = controller.stateFor(spec.id);
+        expect(finalState.isDownloading, isFalse);
+        expect(finalState.lastError, contains('Connection reset'));
+      },
+    );
+
+    test(
+      'deleteModel during in-flight synthesizer.start() closes and awaits worker before deleting model files',
+      () async {
+        final events = <String>[];
+        final startEntered = Completer<void>();
+        final startRelease = Completer<void>();
+        final spec = KittenModelCatalog.microV08;
+
+        final synth = _FakeKittenSynthesizer()
+          ..onStart = (_) async {
+            events.add('start_enter');
+            if (!startEntered.isCompleted) {
+              startEntered.complete();
+            }
+            await startRelease.future;
+            events.add('start_exit');
+          }
+          ..onClose = () async {
+            events.add('close');
+            if (!startRelease.isCompleted) {
+              startRelease.complete();
+            }
+          };
+        final player = _FakeWavAudioPlayer();
+        final osSpeech = _FakeOsSpeechService();
+
+        final controller = TtsLabController(
+          managerFactory: (s) {
+            final m = _FakeKittenModelManager(spec: s, isDownloaded: true);
+            if (s.id == spec.id) {
+              m.onDeleteCachedModel = () async {
+                events.add('delete_files');
+              };
+            }
+            return m;
+          },
+          synthesizer: synth,
+          audioPlayer: player,
+          osFallbackService: osSpeech,
+        );
+        addTearDown(() {
+          controller.dispose();
+          osSpeech.dispose();
+        });
+
+        await controller.init();
+        final playFuture = controller.synthesizeAndPlay(spec);
+        await startEntered.future;
+        expect(synth.isRunning, isFalse);
+
+        await controller.deleteModel(spec);
+        expect(await playFuture, isFalse);
+
+        expect(
+          events,
+          containsAllInOrder(<String>[
+            'start_enter',
+            'close',
+            'start_exit',
+            'delete_files',
+          ]),
+        );
+        expect(controller.stateFor(spec.id).isDownloaded, isFalse);
+      },
+    );
+
+    test(
+      'stale onPlayerComplete does not clear newly active model, and IPA getters are memoized and capped at kMaxKittenIpaRunes',
+      () async {
+        final secondSynthGate = Completer<SynthesizedAudio>();
+        final secondSynthEntered = Completer<void>();
+        var callCount = 0;
+
+        final synth = _FakeKittenSynthesizer()
+          ..onSynthesize = (_, _, _) {
+            callCount++;
+            if (callCount == 2) {
+              if (!secondSynthEntered.isCompleted) {
+                secondSynthEntered.complete();
+              }
+              return secondSynthGate.future;
+            }
+            return Future<SynthesizedAudio>.value(
+              _FakeKittenSynthesizer._buildSampleAudio(),
+            );
+          };
+        final player = _FakeWavAudioPlayer();
+        final osSpeech = _FakeOsSpeechService();
+        final controller = TtsLabController(
+          managerFactory: (s) =>
+              _FakeKittenModelManager(spec: s, isDownloaded: true),
+          synthesizer: synth,
+          audioPlayer: player,
+          osFallbackService: osSpeech,
+        );
+        addTearDown(() {
+          controller.dispose();
+          osSpeech.dispose();
+        });
+
+        // Memoization check across non-text state changes.
+        final initialAuto = controller.autoIpa;
+        final initialFallback = controller.fallbackText;
+        final initialCodepoints = controller.effectiveCodepoints;
+        controller.setSpeed(1.25);
+        controller.setSpeakerId(6);
+        controller.setBoundaryCleanupEnabled(false);
+        expect(identical(controller.autoIpa, initialAuto), isTrue);
+        expect(identical(controller.fallbackText, initialFallback), isTrue);
+        expect(
+          identical(controller.effectiveCodepoints, initialCodepoints),
+          isTrue,
+        );
+
+        // Custom IPA cap uses kMaxKittenIpaRunes (380).
+        expect(kKittenMaxTokenCount, kMaxKittenIpaRunes);
+        controller.setUseCustomIpa(true);
+        controller.setCustomIpa('a' * (kMaxKittenIpaRunes + 50));
+        expect(controller.effectiveCodepoints.length, kMaxKittenIpaRunes);
+        controller.setUseCustomIpa(false);
+
+        // Play first model, then start second model and fire stale onPlayerComplete.
+        const firstSpec = KittenModelCatalog.nanoV08Int8;
+        const secondSpec = KittenModelCatalog.miniV08;
+        expect(await controller.synthesizeAndPlay(firstSpec), isTrue);
+        expect(controller.activeModelId, firstSpec.id);
+
+        final secondPlay = controller.synthesizeAndPlay(secondSpec);
+        await secondSynthEntered.future;
+        expect(controller.activeModelId, secondSpec.id);
+
+        // Stale completion from firstSpec must NOT wipe secondSpec's activeModelId!
+        player.onComplete?.call();
+        expect(controller.activeModelId, secondSpec.id);
+
+        secondSynthGate.complete(_FakeKittenSynthesizer._buildSampleAudio());
+        expect(await secondPlay, isTrue);
+        expect(controller.activeModelId, secondSpec.id);
+        expect(controller.stateFor(secondSpec.id).isPlaying, isTrue);
+      },
+    );
   });
 
   group('TtsValidationLabApp widget tests', () {
@@ -640,6 +885,112 @@ void main() {
           find.textContaining('Unsupported KittenTTS characters'),
           findsOneWidget,
         );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'clicking Play on uncached model shows Stop immediately, and TtsValidationLabPage handles controller swap in didUpdateWidget',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1200, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final downloadGate = Completer<KittenModelPaths>();
+        final synthA = _FakeKittenSynthesizer();
+        final playerA = _FakeWavAudioPlayer();
+        final osSpeechA = _FakeOsSpeechService();
+        final controllerA = TtsLabController(
+          managerFactory: (spec) {
+            final m = _FakeKittenModelManager(spec: spec, isDownloaded: false);
+            if (spec.id == KittenModelCatalog.nanoV02Fp16.id) {
+              m.onEnsureModelReady = (onProgress) {
+                onProgress?.call(
+                  const KittenModelProgress(
+                    stage: KittenModelStage.downloading,
+                    message: 'Downloading...',
+                    fraction: 0.2,
+                  ),
+                );
+                return downloadGate.future;
+              };
+            }
+            return m;
+          },
+          synthesizer: synthA,
+          audioPlayer: playerA,
+          osFallbackService: osSpeechA,
+        )..setInputText('Homo sapiens');
+
+        final synthB = _FakeKittenSynthesizer();
+        final playerB = _FakeWavAudioPlayer();
+        final osSpeechB = _FakeOsSpeechService();
+        final controllerB = TtsLabController(
+          managerFactory: (spec) =>
+              _FakeKittenModelManager(spec: spec, isDownloaded: true),
+          synthesizer: synthB,
+          audioPlayer: playerB,
+          osFallbackService: osSpeechB,
+        )..setInputText('Amanita muscaria');
+
+        addTearDown(() {
+          controllerA.dispose();
+          osSpeechA.dispose();
+          controllerB.dispose();
+          osSpeechB.dispose();
+        });
+
+        await tester.pumpWidget(TtsValidationLabApp(controller: controllerA));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Homo sapiens'), findsWidgets);
+
+        // Tap Play on uncached Nano v0.2 card -> Stop button appears immediately.
+        final nanoCard = find.byKey(
+          ValueKey('model_card_${KittenModelCatalog.nanoV02Fp16.id}'),
+        );
+        final cardPlayButton = find.descendant(
+          of: nanoCard,
+          matching: find.text('Play'),
+        );
+        await tester.ensureVisible(cardPlayButton);
+        await tester.tap(cardPlayButton);
+        await tester.pump();
+
+        // Both AppBar Stop and Card Stop are rendered immediately.
+        expect(find.text('Stop'), findsNWidgets(2));
+
+        // Tap AppBar Stop to cancel queued play.
+        await tester.tap(find.text('Stop').first);
+        await tester.pump();
+        expect(controllerA.activeModelId, isNull);
+
+        downloadGate.complete(
+          const KittenModelPaths(
+            directory: '/tmp/nano',
+            modelPath: '/tmp/nano/model.fp16.onnx',
+            voicesPath: '/tmp/nano/voices.bin',
+            tokensPath: '/tmp/nano/tokens.txt',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Swap controllerA -> controllerB via didUpdateWidget.
+        await tester.pumpWidget(TtsValidationLabApp(controller: controllerB));
+        await tester.pumpAndSettle();
+
+        final inputField = tester.widget<TextField>(
+          find.byKey(const ValueKey('tts_lab_input_field')),
+        );
+        expect(inputField.controller?.text, 'Amanita muscaria');
+
+        // Mutating detached controllerA no longer affects widget state.
+        controllerA.setInputText('Yersinia pestis');
+        await tester.pump();
+        expect(inputField.controller?.text, 'Amanita muscaria');
         expect(tester.takeException(), isNull);
       },
     );

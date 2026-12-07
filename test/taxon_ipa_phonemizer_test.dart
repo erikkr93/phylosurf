@@ -2,7 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ncbi_taxonomy_explorer/utils/taxon_ipa_phonemizer.dart';
 
 void _expectValidKittenIpa(String ipa) {
-  expect(ipa.runes.length, lessThanOrEqualTo(380));
+  expect(ipa.runes.length, lessThanOrEqualTo(kMaxKittenIpaRunes));
   expect(
     ipa,
     isNot(contains('ʧ')),
@@ -665,5 +665,131 @@ void main() {
       expect(truncatedWord.runes.length, lessThanOrEqualTo(380));
       _expectValidKittenIpa(truncatedWord);
     });
+
+    test(
+      'handles NFD combining marks, Latin Extended-A, pre-abbreviation '
+      'diacritic folding, word-final oe/ee/cheese, terminal punctuation '
+      'bounds, and vowelless acronyms',
+      () {
+        expect(kMaxKittenIpaRunes, 380);
+
+        // 1. Diacritics fold before abbreviation rules ('Löf.' must not match
+        //    'f.' -> 'forma'), NFD matches NFC, and Latin Extended-A folds
+        //    without splitting words.
+        final lofIpa = phonemizeScientificNameToKittenIpa('Löf.');
+        expect(lofIpa, 'lˈɑːf');
+        expect(lofIpa, isNot(contains('fˈɔːɹmə')));
+        expect(phonemizeScientificNameToKittenIpa('Lo\u0308f.'), lofIpa);
+        _expectValidKittenIpa(lofIpa);
+
+        final nfcMulleri = phonemizeScientificNameToKittenIpa('Mülleri');
+        final nfdMulleri = phonemizeScientificNameToKittenIpa('Mu\u0308lleri');
+        expect(nfdMulleri, nfcMulleri);
+        expect(nfdMulleri, 'mˈʌlɪɹaɪ');
+        _expectValidKittenIpa(nfdMulleri);
+
+        final tokyoMacron = phonemizeScientificNameToKittenIpa('Tōkyō');
+        final tokyoAscii = phonemizeScientificNameToKittenIpa('Tokyo');
+        expect(tokyoMacron, tokyoAscii);
+        expect(tokyoMacron, isNot(contains(' ')));
+        _expectValidKittenIpa(tokyoMacron);
+
+        expect(
+          phonemizeScientificNameToKittenIpa('dvořákii'),
+          phonemizeScientificNameToKittenIpa('dvorakii'),
+        );
+        expect(
+          phonemizeScientificNameToKittenIpa('łukasiński'),
+          phonemizeScientificNameToKittenIpa('lukasinski'),
+        );
+        expect(
+          phonemizeScientificNameToKittenIpa('þórii'),
+          phonemizeScientificNameToKittenIpa('thorii'),
+        );
+
+        // 2. Word-final 'oe', 'ee', and 'cheese' do not split trailing '-e'.
+        final kalanchoe = phonemizeScientificNameToKittenIpa('Kalanchoe');
+        expect(kalanchoe, 'kəlˈænkoʊ');
+        expect(kalanchoe, isNot(endsWith('oʊi')));
+        _expectValidKittenIpa(kalanchoe);
+
+        expect(phonemizeScientificNameToKittenIpa('Benzoe'), 'bˈɛnzoʊ');
+        expect(phonemizeScientificNameToKittenIpa('cheese'), 'tʃˈiːz');
+        expect(phonemizeScientificNameToKittenIpa('manatee'), endsWith('iː'));
+
+        // 3. withKittenTerminalPunctuation strips OOV ellipsis '…', enforces
+        //    kMaxKittenIpaRunes even when input already ends with './!/?', and
+        //    strips trailing spaces / orphaned stress marks ('ˈ', 'ˌ').
+        final homoRunes = phonemizeScientificNameToKittenCodepoints(
+          'Homo sapiens',
+        );
+        final fromEllipsis = withKittenTerminalPunctuation(<int>[
+          ...homoRunes,
+          0x2026, // '…'
+        ]);
+        expect(fromEllipsis, <int>[...homoRunes, 0x002E]);
+        expect(fromEllipsis.contains(0x2026), isFalse);
+        expect(withKittenTerminalPunctuation(const <int>[0x2026]), isEmpty);
+
+        final overlongAlreadyDotted = <int>[
+          ...List<int>.filled(400, 0x0061),
+          0x002E,
+        ];
+        final cappedDotted = withKittenTerminalPunctuation(
+          overlongAlreadyDotted,
+        );
+        expect(cappedDotted.length, kMaxKittenIpaRunes);
+        expect(cappedDotted.last, 0x002E);
+
+        final overlongWithExclamation = <int>[
+          ...List<int>.filled(400, 0x0061),
+          0x0021,
+        ];
+        final cappedExclamation = withKittenTerminalPunctuation(
+          overlongWithExclamation,
+        );
+        expect(cappedExclamation.length, kMaxKittenIpaRunes);
+        expect(cappedExclamation.last, 0x0021);
+
+        // Truncation landing right after primary ('ˈ') or secondary ('ˌ')
+        // stress must strip the orphaned stress mark before appending '.'.
+        final primaryStressAtCap = <int>[
+          ...List<int>.filled(kMaxKittenIpaRunes - 2, 0x0061),
+          0x02C8, // 'ˈ' at index 378
+          0x0061, // 'a' at index 379 (truncated to make room for '.')
+        ];
+        final cappedPrimary = withKittenTerminalPunctuation(primaryStressAtCap);
+        expect(cappedPrimary.length, kMaxKittenIpaRunes - 1);
+        expect(cappedPrimary.last, 0x002E);
+        expect(cappedPrimary[cappedPrimary.length - 2], 0x0061);
+
+        final secondaryStressDottedAtCap = <int>[
+          ...List<int>.filled(kMaxKittenIpaRunes - 2, 0x0061),
+          0x02CC, // 'ˌ' at index 378
+          0x0061,
+          0x002E,
+        ];
+        final cappedSecondary = withKittenTerminalPunctuation(
+          secondaryStressDottedAtCap,
+        );
+        expect(cappedSecondary.length, kMaxKittenIpaRunes - 1);
+        expect(cappedSecondary.last, 0x002E);
+        expect(cappedSecondary[cappedSecondary.length - 2], 0x0061);
+
+        expect(
+          withKittenTerminalPunctuation(<int>[...homoRunes, 0x0020, 0x02C8]),
+          <int>[...homoRunes, 0x002E],
+        );
+
+        // 4. Vowelless alphabetic strain/virus codes spell letter-by-letter.
+        expect(phonemizeScientificNameToKittenIpa('BCG'), 'bˈiː sˈiː dʒˈiː');
+        expect(phonemizeScientificNameToKittenIpa('TMV'), 'tˈiː ˈɛm vˈiː');
+        expect(phonemizeScientificNameToKittenIpa('RSV'), 'ˈɑːɹ ˈɛs vˈiː');
+        expect(
+          phonemizeScientificNameToKittenIpa('Mycobacterium bovis BCG'),
+          'mˌaɪkoʊbæktˈɪɹiəm bˈoʊvɪs bˈiː sˈiː dʒˈiː',
+        );
+      },
+    );
   });
 }

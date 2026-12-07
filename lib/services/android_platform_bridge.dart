@@ -1,11 +1,15 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+const MethodChannel kAndroidPlatformChannel = MethodChannel(
+  'phylosurf/android_platform',
+);
+
 class AndroidPlatformBridge {
   const AndroidPlatformBridge._();
 
   static const String channelName = 'phylosurf/android_platform';
-  static const MethodChannel _channel = MethodChannel(channelName);
+  static const MethodChannel channel = kAndroidPlatformChannel;
 
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -13,7 +17,7 @@ class AndroidPlatformBridge {
   static Future<void> setKeepScreenOn(bool enabled) async {
     if (!_isAndroid) return;
     try {
-      await _channel.invokeMethod<void>('setKeepScreenOn', {
+      await channel.invokeMethod<void>('setKeepScreenOn', {
         'enabled': enabled,
       });
     } on MissingPluginException {
@@ -26,7 +30,7 @@ class AndroidPlatformBridge {
   static Future<bool> shareText(String text, {String? subject}) async {
     if (!_isAndroid) return false;
     try {
-      final handled = await _channel.invokeMethod<bool>('shareText', {
+      final handled = await channel.invokeMethod<bool>('shareText', {
         'text': text,
         'subject': subject,
       });

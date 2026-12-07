@@ -9,11 +9,12 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 if (-not $FlutterBin) {
+    $userFlutterBat = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE "flutter\bin\flutter.bat" } else { $null }
     $flutterCmd = Get-Command flutter -ErrorAction SilentlyContinue
     if ($flutterCmd) {
         $FlutterBin = $flutterCmd.Source
-    } elseif (Test-Path "C:\Users\erikkr\flutter\bin\flutter.bat") {
-        $FlutterBin = "C:\Users\erikkr\flutter\bin\flutter.bat"
+    } elseif ($userFlutterBat -and (Test-Path $userFlutterBat)) {
+        $FlutterBin = $userFlutterBat
     } else {
         $FlutterBin = "flutter"
     }

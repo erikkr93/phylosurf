@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -161,6 +162,8 @@ class KittenModelManager {
     Future<Directory> Function()? baseDirProvider,
     Uri? downloadUri,
     this.cleanupObsoleteModels = true,
+    this.connectTimeout = const Duration(seconds: 15),
+    this.chunkTimeout = const Duration(seconds: 20),
   }) : _spec = spec ?? KittenModelCatalog.nanoV08Fp32,
        _client = client ?? http.Client(),
        _ownsClient = client == null,
@@ -175,16 +178,48 @@ class KittenModelManager {
   final Future<Directory> Function() _baseDirProvider;
   final Uri _downloadUri;
   final bool cleanupObsoleteModels;
+  final Duration connectTimeout;
+  final Duration chunkTimeout;
 
   KittenModelSpec get spec => _spec;
 
+  int _generation = 0;
+  bool _isDisposed = false;
+  StreamSubscription<List<int>>? _activeDownloadSub;
+  Completer<void>? _activeDownloadCompleter;
+  Completer<void>? _activeSinkClosed;
+  KittenModelProgress? _lastProgress;
   Future<KittenModelPaths>? _inFlightEnsure;
   final List<void Function(KittenModelProgress progress)> _progressListeners =
       [];
 
   void dispose() {
+    if (_isDisposed) {
+      return;
+    }
+    _isDisposed = true;
+    _generation++;
+    _inFlightEnsure = null;
+    _lastProgress = null;
+    _progressListeners.clear();
+    unawaited(_cancelActiveDownload());
     if (_ownsClient) {
       _client.close();
+    }
+  }
+
+  Future<void> _cancelActiveDownload() async {
+    final sub = _activeDownloadSub;
+    _activeDownloadSub = null;
+    final completer = _activeDownloadCompleter;
+    _activeDownloadCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.completeError(StateError('Model download cancelled'));
+    }
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
     }
   }
 
@@ -203,8 +238,18 @@ class KittenModelManager {
     return null;
   }
 
-  /// Deletes the cached model directory for [_spec] if it exists.
+  /// Deletes the cached model directory for [_spec] if it exists, cancelling
+  /// any in-flight download or extraction for [_spec].
   Future<void> deleteCachedModel() async {
+    _generation++;
+    _inFlightEnsure = null;
+    _lastProgress = null;
+    final sinkClosed = _activeSinkClosed;
+    await _cancelActiveDownload();
+    if (sinkClosed != null) {
+      await sinkClosed.future;
+    }
+
     final modelsRoot = await _resolveModelsRoot();
     final targetDir = Directory(p.join(modelsRoot.path, _spec.id));
     if (targetDir.existsSync()) {
@@ -241,12 +286,21 @@ class KittenModelManager {
   Future<KittenModelPaths> ensureModelReady({
     void Function(KittenModelProgress progress)? onProgress,
   }) async {
-    if (onProgress != null) {
-      _progressListeners.add(onProgress);
+    if (_isDisposed) {
+      throw StateError('KittenModelManager has been disposed');
     }
 
     final existing = _inFlightEnsure;
     if (existing != null) {
+      if (onProgress != null) {
+        _progressListeners.add(onProgress);
+        final last = _lastProgress;
+        if (last != null) {
+          try {
+            onProgress(last);
+          } catch (_) {}
+        }
+      }
       try {
         return await existing;
       } finally {
@@ -256,13 +310,19 @@ class KittenModelManager {
       }
     }
 
-    final future = _ensureModelReadyInternal();
+    if (onProgress != null) {
+      _progressListeners.add(onProgress);
+    }
+    _lastProgress = null;
+    final gen = _generation;
+    final future = _ensureModelReadyInternal(gen);
     _inFlightEnsure = future;
     try {
       return await future;
     } finally {
       if (identical(_inFlightEnsure, future)) {
         _inFlightEnsure = null;
+        _lastProgress = null;
       }
       if (onProgress != null) {
         _progressListeners.remove(onProgress);
@@ -270,15 +330,19 @@ class KittenModelManager {
     }
   }
 
-  Future<KittenModelPaths> _ensureModelReadyInternal() async {
+  Future<KittenModelPaths> _ensureModelReadyInternal(int gen) async {
     _emitProgress(
       const KittenModelProgress(
         stage: KittenModelStage.checking,
         message: 'Checking KittenTTS voice model...',
       ),
+      gen: gen,
     );
 
     final cached = await getReadyModelPaths();
+    if (_isDisposed || gen != _generation) {
+      throw StateError('Model download cancelled');
+    }
     if (cached != null) {
       _emitProgress(
         const KittenModelProgress(
@@ -286,28 +350,31 @@ class KittenModelManager {
           message: 'Voice model ready.',
           fraction: 1.0,
         ),
+        gen: gen,
       );
       return cached;
     }
 
     final modelsRoot = await _resolveModelsRoot();
+    if (_isDisposed || gen != _generation) {
+      throw StateError('Model download cancelled');
+    }
     if (!modelsRoot.existsSync()) {
       await modelsRoot.create(recursive: true);
     }
 
+    final suffix = gen == 0 ? '' : '.$gen';
     final archivePartFile = File(
-      p.join(modelsRoot.path, '${_spec.id}.tar.bz2.part'),
+      p.join(modelsRoot.path, '${_spec.id}$suffix.tar.bz2.part'),
     );
-    final tempTarFile = File(p.join(modelsRoot.path, '${_spec.id}.tar.part'));
-    final stagingDir = Directory(p.join(modelsRoot.path, '${_spec.id}.staging'));
+    final stagingDir = Directory(
+      p.join(modelsRoot.path, '${_spec.id}$suffix.staging'),
+    );
     final targetDir = Directory(p.join(modelsRoot.path, _spec.id));
 
     try {
       if (archivePartFile.existsSync()) {
         await archivePartFile.delete();
-      }
-      if (tempTarFile.existsSync()) {
-        await tempTarFile.delete();
       }
       if (stagingDir.existsSync()) {
         await stagingDir.delete(recursive: true);
@@ -319,12 +386,23 @@ class KittenModelManager {
           message: 'Downloading voice model...',
           fraction: 0.0,
         ),
+        gen: gen,
       );
 
       final request = http.Request('GET', _downloadUri);
-      final response = await _client.send(request);
+      final response = await _client.send(request).timeout(connectTimeout);
+      if (_isDisposed || gen != _generation) {
+        await response.stream
+            .timeout(chunkTimeout)
+            .drain<void>()
+            .catchError((Object _) {});
+        throw StateError('Model download cancelled');
+      }
       if (response.statusCode != 200) {
-        await response.stream.listen((_) {}).cancel();
+        await response.stream
+            .timeout(chunkTimeout)
+            .drain<void>()
+            .catchError((Object _) {});
         throw HttpException(
           'Failed to download KittenTTS model (HTTP ${response.statusCode})',
           uri: _downloadUri,
@@ -333,6 +411,7 @@ class KittenModelManager {
 
       final totalBytes = response.contentLength;
       var receivedBytes = 0;
+      var unflushedBytes = 0;
       final throttleWatch = Stopwatch()..start();
       var lastEmittedBytes = -1;
 
@@ -351,29 +430,95 @@ class KittenModelManager {
             message: 'Downloading voice model ($mb$totalLabel)...',
             fraction: fraction,
           ),
+          gen: gen,
         );
         lastEmittedBytes = receivedBytes;
         throttleWatch.reset();
       }
 
       final sink = archivePartFile.openWrite();
-      try {
-        await for (final chunk in response.stream) {
+      final sinkClosed = Completer<void>();
+      _activeSinkClosed = sinkClosed;
+      final downloadCompleter = Completer<void>();
+      _activeDownloadCompleter = downloadCompleter;
+      late final StreamSubscription<List<int>> sub;
+      sub = response.stream.timeout(chunkTimeout).listen(
+        (chunk) {
+          if (_isDisposed || gen != _generation) {
+            if (!downloadCompleter.isCompleted) {
+              downloadCompleter.completeError(
+                StateError('Model download cancelled'),
+              );
+            }
+            return;
+          }
           sink.add(chunk);
           receivedBytes += chunk.length;
+          unflushedBytes += chunk.length;
+          if (unflushedBytes >= 1024 * 1024) {
+            unflushedBytes = 0;
+            sub.pause(sink.flush());
+          }
 
           final isFinalChunk = totalBytes != null &&
               totalBytes > 0 &&
               receivedBytes >= totalBytes;
-          if (isFinalChunk || throttleWatch.elapsedMilliseconds >= 100) {
+          if (lastEmittedBytes < 0 ||
+              isFinalChunk ||
+              throttleWatch.elapsedMilliseconds >= 100) {
             emitDownloadProgress();
           }
-        }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!downloadCompleter.isCompleted) {
+            downloadCompleter.completeError(error, stackTrace);
+          }
+        },
+        onDone: () {
+          if (!downloadCompleter.isCompleted) {
+            downloadCompleter.complete();
+          }
+        },
+        cancelOnError: true,
+      );
+      _activeDownloadSub = sub;
+
+      try {
+        await downloadCompleter.future;
         if (receivedBytes > 0 && lastEmittedBytes != receivedBytes) {
           emitDownloadProgress();
         }
       } finally {
-        await sink.close();
+        if (identical(_activeDownloadSub, sub)) {
+          _activeDownloadSub = null;
+        }
+        if (identical(_activeDownloadCompleter, downloadCompleter)) {
+          _activeDownloadCompleter = null;
+        }
+        try {
+          await sub.cancel();
+        } catch (_) {}
+        try {
+          await sink.close();
+        } finally {
+          if (identical(_activeSinkClosed, sinkClosed)) {
+            _activeSinkClosed = null;
+          }
+          if (!sinkClosed.isCompleted) {
+            sinkClosed.complete();
+          }
+        }
+      }
+
+      if (_isDisposed || gen != _generation) {
+        throw StateError('Model download cancelled');
+      }
+
+      if (totalBytes != null && totalBytes > 0 && receivedBytes < totalBytes) {
+        throw HttpException(
+          'Incomplete model download ($receivedBytes / $totalBytes bytes)',
+          uri: _downloadUri,
+        );
       }
 
       _emitProgress(
@@ -382,18 +527,26 @@ class KittenModelManager {
           message: 'Extracting voice model files...',
           fraction: 0.9,
         ),
+        gen: gen,
       );
 
       final archivePath = archivePartFile.path;
       final stagingPath = stagingDir.path;
-      final tempTarPath = tempTarFile.path;
       final targetModelFileName = _spec.modelFileName;
       await _runExtractInIsolate(
         archivePath: archivePath,
         stagingDirPath: stagingPath,
-        tempTarPath: tempTarPath,
         targetModelFileName: targetModelFileName,
       );
+
+      if (_isDisposed || gen != _generation) {
+        if (stagingDir.existsSync()) {
+          try {
+            await stagingDir.delete(recursive: true);
+          } catch (_) {}
+        }
+        throw StateError('Model download cancelled');
+      }
 
       if (targetDir.existsSync()) {
         await targetDir.delete(recursive: true);
@@ -410,17 +563,13 @@ class KittenModelManager {
           message: 'Voice model ready.',
           fraction: 1.0,
         ),
+        gen: gen,
       );
       return readyPaths;
     } finally {
       if (archivePartFile.existsSync()) {
         try {
           await archivePartFile.delete();
-        } catch (_) {}
-      }
-      if (tempTarFile.existsSync()) {
-        try {
-          await tempTarFile.delete();
         } catch (_) {}
       }
       if (stagingDir.existsSync()) {
@@ -466,9 +615,15 @@ class KittenModelManager {
     return await file.exists() && await file.length() > 0;
   }
 
-  void _emitProgress(KittenModelProgress progress) {
+  void _emitProgress(KittenModelProgress progress, {int? gen}) {
+    if (_isDisposed || (gen != null && gen != _generation)) {
+      return;
+    }
+    _lastProgress = progress;
     for (final listener in List.of(_progressListeners)) {
-      listener(progress);
+      try {
+        listener(progress);
+      } catch (_) {}
     }
   }
 }
@@ -476,14 +631,12 @@ class KittenModelManager {
 Future<void> _runExtractInIsolate({
   required String archivePath,
   required String stagingDirPath,
-  required String tempTarPath,
   required String targetModelFileName,
 }) {
   return Isolate.run(
     () => _extractRequiredModelFiles(
       archivePath: archivePath,
       stagingDirPath: stagingDirPath,
-      tempTarPath: tempTarPath,
       targetModelFileName: targetModelFileName,
     ),
   );
@@ -492,7 +645,6 @@ Future<void> _runExtractInIsolate({
 void _extractRequiredModelFiles({
   required String archivePath,
   required String stagingDirPath,
-  required String tempTarPath,
   required String targetModelFileName,
 }) {
   final stagingDir = Directory(stagingDirPath);
@@ -501,90 +653,78 @@ void _extractRequiredModelFiles({
   }
   stagingDir.createSync(recursive: true);
 
-  final tempTarFile = File(tempTarPath);
+  var extractedExactModel = false;
+  final bz2Input = InputFileStream(archivePath);
+  final lazyTar = BZip2Decoder().decodeLazy(bz2Input, verify: true);
   try {
-    if (tempTarFile.existsSync()) {
-      tempTarFile.deleteSync();
-    }
+    TarDecoder().decodeStream(
+      lazyTar,
+      verify: true,
+      keepEntries: false,
+      callback: (entry) {
+        if (!entry.isFile || entry.isSymbolicLink) {
+          return;
+        }
 
-    final bz2Input = InputFileStream(archivePath);
-    final tarOutput = OutputFileStream(tempTarPath);
-    try {
-      BZip2Decoder().decodeStream(bz2Input, tarOutput, verify: true);
-    } finally {
-      tarOutput.closeSync();
-      bz2Input.closeSync();
-    }
+        final normalized = entry.name.replaceAll('\\', '/');
+        final segments = normalized
+            .split('/')
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+        if (segments.isEmpty ||
+            segments.contains('espeak-ng-data') ||
+            segments.contains('__MACOSX') ||
+            segments.any((s) => s != '.' && s.startsWith('.'))) {
+          return;
+        }
 
-    var extractedExactModel = false;
-    final tarInput = InputFileStream(tempTarPath);
-    try {
-      TarDecoder().decodeStream(
-        tarInput,
-        verify: true,
-        keepEntries: false,
-        callback: (entry) {
-          if (!entry.isFile || entry.isSymbolicLink) {
-            return;
-          }
+        final fileName = p.posix.basename(normalized);
+        final String outputFileName;
+        if (fileName == KittenModelManager.voicesFileName) {
+          outputFileName = KittenModelManager.voicesFileName;
+        } else if (fileName == KittenModelManager.tokensFileName) {
+          outputFileName = KittenModelManager.tokensFileName;
+        } else if (fileName == targetModelFileName) {
+          outputFileName = targetModelFileName;
+          extractedExactModel = true;
+        } else if (fileName.endsWith('.onnx') && !extractedExactModel) {
+          outputFileName = targetModelFileName;
+        } else {
+          return;
+        }
 
-          final normalized = entry.name.replaceAll('\\', '/');
-          final segments = normalized.split('/');
-          if (segments.contains('espeak-ng-data')) {
-            return;
-          }
-
-          final fileName = p.basename(normalized);
-          final String outputFileName;
-          if (fileName == KittenModelManager.voicesFileName) {
-            outputFileName = KittenModelManager.voicesFileName;
-          } else if (fileName == KittenModelManager.tokensFileName) {
-            outputFileName = KittenModelManager.tokensFileName;
-          } else if (fileName == targetModelFileName) {
-            outputFileName = targetModelFileName;
-            extractedExactModel = true;
-          } else if (fileName.endsWith('.onnx') && !extractedExactModel) {
-            outputFileName = targetModelFileName;
-          } else {
-            return;
-          }
-
-          final outPath = p.join(stagingDirPath, outputFileName);
-          final outStream = OutputFileStream(outPath);
-          try {
-            entry.writeContent(outStream);
-          } finally {
-            outStream.closeSync();
-          }
-        },
-      );
-    } finally {
-      tarInput.closeSync();
-    }
-
-    final requiredFileNames = [
-      targetModelFileName,
-      KittenModelManager.voicesFileName,
-      KittenModelManager.tokensFileName,
-    ];
-    final missingOrEmpty = <String>[];
-    for (final fileName in requiredFileNames) {
-      final extractedFile = File(p.join(stagingDirPath, fileName));
-      if (!extractedFile.existsSync() || extractedFile.lengthSync() <= 0) {
-        missingOrEmpty.add(fileName);
-      }
-    }
-    if (missingOrEmpty.isNotEmpty) {
-      throw StateError(
-        'Extracted KittenTTS archive is missing or has empty required files: '
-        '${missingOrEmpty.join(', ')}',
-      );
-    }
+        final outPath = p.join(stagingDirPath, outputFileName);
+        final outStream = OutputFileStream(outPath);
+        try {
+          entry.writeContent(outStream);
+        } finally {
+          outStream.closeSync();
+        }
+      },
+    );
   } finally {
-    if (tempTarFile.existsSync()) {
-      try {
-        tempTarFile.deleteSync();
-      } catch (_) {}
+    try {
+      lazyTar.closeSync();
+    } catch (_) {}
+    bz2Input.closeSync();
+  }
+
+  final requiredFileNames = [
+    targetModelFileName,
+    KittenModelManager.voicesFileName,
+    KittenModelManager.tokensFileName,
+  ];
+  final missingOrEmpty = <String>[];
+  for (final fileName in requiredFileNames) {
+    final extractedFile = File(p.join(stagingDirPath, fileName));
+    if (!extractedFile.existsSync() || extractedFile.lengthSync() <= 0) {
+      missingOrEmpty.add(fileName);
     }
+  }
+  if (missingOrEmpty.isNotEmpty) {
+    throw StateError(
+      'Extracted KittenTTS archive is missing or has empty required files: '
+      '${missingOrEmpty.join(', ')}',
+    );
   }
 }

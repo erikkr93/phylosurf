@@ -16,8 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install SQLite library
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Verify Git tag matches pubspec.yaml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          RAW_VERSION=$(grep -E '^[[:space:]]*version:[[:space:]]*' pubspec.yaml | head -n 1 | sed -E 's/^[[:space:]]*version:[[:space:]]*//; s/[[:space:]]*(#.*)?$//' | tr -d "\r\"'")
+          if [[ ! "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\+[0-9]+$ ]]; then
+            echo "::error::Invalid pubspec.yaml version '${RAW_VERSION}'. Expected '<major>.<minor>.<patch>[-prerelease]+<buildNumber>' (e.g. 1.3.0+5)."
+            exit 1
+          fi
+          PUBSPEC_SEMVER="${RAW_VERSION%%+*}"
+          TAG_SEMVER="${GITHUB_REF_NAME#v}"
+          if [[ "$TAG_SEMVER" != "$PUBSPEC_SEMVER" ]]; then
+            echo "::error::Git tag '${GITHUB_REF_NAME}' (${TAG_SEMVER}) does not match pubspec.yaml version '${RAW_VERSION}' (${PUBSPEC_SEMVER})."
+            exit 1
+          fi
+          echo "Verified Git tag ${GITHUB_REF_NAME} matches pubspec.yaml version ${RAW_VERSION}."
 
       - uses: subosito/flutter-action@v2
         with:
@@ -45,7 +58,7 @@ jobs:
 
       - name: Build Windows installer & portable ZIP
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Rebuild
+        run: ./scripts/package_windows.ps1 -Rebuild
 
       - uses: actions/upload-artifact@v4
         with:
@@ -70,7 +83,7 @@ jobs:
 
       - name: Package macOS ZIP
         run: |
-          VERSION=$(grep -E '^\s*version:' pubspec.yaml | head -n 1 | awk '{print $2}' | cut -d'+' -f1)
+          VERSION=$(grep -E '^\s*version:' pubspec.yaml | head -n 1 | awk '{print $2}' | tr -d '\r' | cut -d'+' -f1)
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent \
             build/macos/Build/Products/Release/PhyloSurf.app \
@@ -82,7 +95,7 @@ jobs:
           path: dist/*
 
   build-android:
-    name: Build Android APK
+    name: Build Android APKs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +105,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - uses: gradle/actions/setup-gradle@v4
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -99,14 +114,33 @@ jobs:
 
       - run: flutter pub get
 
-      - name: Build Android release APK
-        run: flutter build apk --release -t lib/main.dart
-
-      - name: Stage Android APK
+      - name: Decode Android release keystore
+        if: env.KEYSTORE_B64 != ''
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          VERSION=$(grep -E '^\s*version:' pubspec.yaml | head -n 1 | awk '{print $2}' | cut -d'+' -f1)
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/upload-keystore.jks"
+
+      - name: Build Android release APKs
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --split-per-abi -t lib/main.dart
+
+      - name: Clean up Android release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
+
+      - name: Stage Android APKs
+        run: |
+          VERSION=$(grep -E '^\s*version:' pubspec.yaml | head -n 1 | awk '{print $2}' | tr -d '\r' | cut -d'+' -f1)
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/phylosurf.apk "dist/PhyloSurf-${VERSION}-Android.apk"
+          cp build/app/outputs/flutter-apk/phylosurf-arm64-v8a.apk "dist/PhyloSurf-${VERSION}-Android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/phylosurf-armeabi-v7a.apk "dist/PhyloSurf-${VERSION}-Android-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/phylosurf-x86_64.apk "dist/PhyloSurf-${VERSION}-Android-x86_64.apk"
 
       - uses: actions/upload-artifact@v4
         with:

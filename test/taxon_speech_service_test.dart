@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ncbi_taxonomy_explorer/services/taxon_speech_service.dart';
@@ -18,6 +20,7 @@ class FakeTtsEngine implements TtsEngine {
   Object? speakError;
   Object? stopError;
   bool throwStopSynchronously = false;
+  Future<bool> Function(String language)? onIsLanguageAvailable;
 
   final List<String> checkedLanguages = <String>[];
   final List<String> selectedLanguages = <String>[];
@@ -37,6 +40,10 @@ class FakeTtsEngine implements TtsEngine {
   Future<bool> isLanguageAvailable(String language) async {
     checkedLanguages.add(language);
     callLog.add('isLanguageAvailable:$language');
+    final hook = onIsLanguageAvailable;
+    if (hook != null) {
+      return hook(language);
+    }
     if (failingLanguageChecks.contains(language)) {
       throw StateError('Failed to query $language');
     }
@@ -389,5 +396,77 @@ void main() {
       expect(service.dispose, returnsNormally);
       expect(engine.stopCount, 1);
     });
+
+    test(
+      'stop() during initial isLanguageAvailable configuration prevents stale speech from starting',
+      () async {
+        final langCompleter = Completer<bool>();
+        final langQueried = Completer<void>();
+        final engine = FakeTtsEngine()
+          ..onIsLanguageAvailable = (language) {
+            if (!langQueried.isCompleted) {
+              langQueried.complete();
+            }
+            return langCompleter.future;
+          };
+        final service = FlutterTtsTaxonSpeechService(
+          engine: engine,
+          formatter: (name) => name,
+        );
+        addTearDown(service.dispose);
+
+        final speakFuture = service.speakScientificName('Homo sapiens');
+        await langQueried.future;
+
+        await service.stop();
+        langCompleter.complete(true);
+
+        expect(await speakFuture, isFalse);
+        expect(engine.spokenTexts, isEmpty);
+        expect(service.isSpeaking, isFalse);
+        expect(service.activeScientificName, isNull);
+      },
+    );
+
+    test(
+      'delayed native onCancel from stopping Homo sapiens does not wipe Pan troglodytes state, and empty input clears prior lastError',
+      () async {
+        final engine = FakeTtsEngine();
+        final service = FlutterTtsTaxonSpeechService(
+          engine: engine,
+          formatter: (name) => name,
+        );
+        addTearDown(service.dispose);
+
+        expect(await service.speakScientificName('Homo sapiens'), isTrue);
+        expect(service.isSpeaking, isTrue);
+        expect(service.activeScientificName, 'Homo sapiens');
+
+        // Switching while speaking stops Homo sapiens and starts Pan troglodytes.
+        expect(await service.speakScientificName('Pan troglodytes'), isTrue);
+        expect(engine.stopCount, 1);
+        expect(service.isSpeaking, isTrue);
+        expect(service.activeScientificName, 'Pan troglodytes');
+
+        // Delayed native onCancel from stopping Homo sapiens arrives late:
+        engine.onCancel!();
+        expect(service.isSpeaking, isTrue);
+        expect(service.activeScientificName, 'Pan troglodytes');
+
+        // A genuine subsequent cancel of Pan troglodytes still clears state.
+        engine.onCancel!();
+        expect(service.isSpeaking, isFalse);
+        expect(service.activeScientificName, isNull);
+
+        // Empty input clears any stale lastError.
+        engine.speakError = StateError('Temporary audio failure');
+        expect(await service.speakScientificName('Canis lupus'), isFalse);
+        expect(service.lastError, isNotNull);
+
+        engine.speakError = null;
+        expect(await service.speakScientificName('   '), isFalse);
+        expect(service.lastError, isNull);
+      },
+    );
   });
 }

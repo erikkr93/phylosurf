@@ -8,7 +8,7 @@
 PRODUCT_NAME = PhyloSurf
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.example.phylosurf
+PRODUCT_BUNDLE_IDENTIFIER = io.github.erikkr93.phylosurf
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 Erik Kristiansson. All rights reserved.

@@ -50,6 +50,17 @@ class MacosPlatformBridge {
     }
   }
 
+  static Future<void> showWindow() async {
+    if (!_isMacOS) return;
+    try {
+      await channel.invokeMethod<void>('showWindow');
+    } on MissingPluginException {
+      // No native handler registered (e.g. tests or non-macOS embedder).
+    } on PlatformException {
+      // Non-fatal show window failure; ignore gracefully.
+    }
+  }
+
   static Future<void> setPreventSleep(bool enabled) async {
     if (!_isMacOS) return;
     try {

@@ -25,10 +25,14 @@ Future<bool> openExternalUri(
   Uri uri, {
   Future<bool> Function(Uri uri)? launcher,
 }) async {
-  if (launcher != null) {
-    return launcher(uri);
+  try {
+    if (launcher != null) {
+      return await launcher(uri);
+    }
+    return await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } catch (_) {
+    return false;
   }
-  return launchUrl(uri, mode: LaunchMode.externalApplication);
 }
 
 const Set<String> _italicizedBiologicalRanks = {

@@ -123,6 +123,8 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
   String? _activeScientificName;
   String? _lastError;
   bool _isDisposed = false;
+  int _requestSeq = 0;
+  bool _ignoringStopCancel = false;
 
   @override
   bool get isSpeaking => _isSpeaking;
@@ -141,7 +143,7 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
     final engine = _engine ??= _FlutterTtsEngine();
 
     engine.setStartHandler(() {
-      if (_isDisposed) return;
+      if (_isDisposed || _activeScientificName == null) return;
       _isSpeaking = true;
       _lastError = null;
       _safeNotifyListeners();
@@ -149,6 +151,7 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
     engine.setCompletionHandler(() {
       if (_isDisposed) return;
+      _ignoringStopCancel = false;
       _isSpeaking = false;
       _activeScientificName = null;
       _safeNotifyListeners();
@@ -156,6 +159,10 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
     engine.setCancelHandler(() {
       if (_isDisposed) return;
+      if (_ignoringStopCancel) {
+        _ignoringStopCancel = false;
+        return;
+      }
       _isSpeaking = false;
       _activeScientificName = null;
       _safeNotifyListeners();
@@ -163,6 +170,7 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
     engine.setErrorHandler((dynamic message) {
       if (_isDisposed) return;
+      _ignoringStopCancel = false;
       _isSpeaking = false;
       _activeScientificName = null;
       _lastError = message?.toString() ?? 'Unknown TTS error';
@@ -170,8 +178,10 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
     });
 
     for (final locale in _preferredLocales) {
+      if (_isDisposed) return engine;
       try {
         final available = await engine.isLanguageAvailable(locale);
+        if (_isDisposed) return engine;
         if (available) {
           await engine.setLanguage(locale);
           break;
@@ -181,18 +191,21 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
       }
     }
 
+    if (_isDisposed) return engine;
     try {
       await engine.setSpeechRate(_defaultSpeechRate);
     } catch (_) {
       // Ignore platform speech-rate configuration failures.
     }
 
+    if (_isDisposed) return engine;
     try {
       await engine.setVolume(_defaultVolume);
     } catch (_) {
       // Ignore platform volume configuration failures.
     }
 
+    if (_isDisposed) return engine;
     try {
       await engine.setPitch(_defaultPitch);
     } catch (_) {
@@ -210,17 +223,28 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
     final formatted = _formatter(scientificName).trim();
     if (formatted.isEmpty) {
+      if (_lastError != null) {
+        _lastError = null;
+        _safeNotifyListeners();
+      }
       return false;
     }
 
+    final seq = ++_requestSeq;
+
     final engine = await _ensureConfigured();
-    if (_isDisposed) {
+    if (_isDisposed || seq != _requestSeq) {
       return false;
     }
 
     if (_isSpeaking) {
-      await stop();
-      if (_isDisposed) {
+      _ignoringStopCancel = true;
+      try {
+        await engine.stop();
+      } catch (_) {
+        _ignoringStopCancel = false;
+      }
+      if (_isDisposed || seq != _requestSeq) {
         return false;
       }
     }
@@ -232,8 +256,21 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
     try {
       await engine.speak(formatted);
+      if (_isDisposed || seq != _requestSeq) {
+        _ignoringStopCancel = true;
+        try {
+          await engine.stop();
+        } catch (_) {
+          _ignoringStopCancel = false;
+        }
+        return false;
+      }
       return true;
     } catch (e) {
+      if (_isDisposed || seq != _requestSeq) {
+        return false;
+      }
+      _ignoringStopCancel = false;
       _isSpeaking = false;
       _activeScientificName = null;
       _lastError = '$e';
@@ -244,17 +281,31 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
 
   @override
   Future<void> stop() async {
-    final engine = _engine;
-    if (engine != null) {
-      try {
-        await engine.stop();
-      } catch (_) {
-        // Best-effort stop; always clear local playback state.
-      }
+    if (_isDisposed) {
+      return;
     }
+    final seq = ++_requestSeq;
+    final wasSpeaking = _isSpeaking;
     _isSpeaking = false;
     _activeScientificName = null;
     _safeNotifyListeners();
+
+    final engine = _engine;
+    if (engine != null) {
+      if (wasSpeaking) {
+        _ignoringStopCancel = true;
+      }
+      try {
+        await engine.stop();
+      } catch (_) {
+        _ignoringStopCancel = false;
+        // Best-effort stop; always clear local playback state.
+      }
+    }
+
+    if (_isDisposed || seq != _requestSeq) {
+      return;
+    }
   }
 
   void _safeNotifyListeners() {
@@ -269,8 +320,20 @@ class FlutterTtsTaxonSpeechService extends TaxonSpeechService {
       return;
     }
     _isDisposed = true;
+    _requestSeq++;
+    _ignoringStopCancel = false;
+    _isSpeaking = false;
+    _activeScientificName = null;
     final engine = _engine;
     if (engine != null) {
+      try {
+        engine.setStartHandler(() {});
+        engine.setCompletionHandler(() {});
+        engine.setCancelHandler(() {});
+        engine.setErrorHandler((dynamic _) {});
+      } catch (_) {
+        // Best-effort callback detachment.
+      }
       try {
         unawaited(engine.stop().catchError((Object _) {}));
       } catch (_) {
