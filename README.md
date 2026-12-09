@@ -9,6 +9,12 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Neural Scientific-Name Pronunciation (TTS)**: One-click Anglicized text-to-speech on every taxon page powered by offline **KittenTTS Nano v0.8 fp32** (`sherpa_onnx`, 24 kHz 15M-param neural voice downloaded once on first use, ~61 MB) with a custom 2-pass Latin/Greek IPA phonemizer and automatic OS-native `flutter_tts` fallback.
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
+- **Publication-Grade Vector Cladogram Export (Windows)**: Exports taxonomic subtrees up to 15,000 tips to true-vector PDF and SVG in conventional or circular polar layouts, with biological nomenclature italics, live frustum-culled preview, and typography scaling controls.
+
+## What's New in v1.5.0
+- **True-Vector PDF & SVG Cladogram Export (Windows)**: Added a dedicated cladogram exporter supporting subtrees up to 15,000 tips with target-rank selection, Conventional and Circular (curved/orthogonal) polar routing, open root hub, inter-genus micro-gaps, polytypic sector highlights, dynamic SVG `viewBox`, and auto-scaled PDF `MediaBox` margins so long tip labels never clip.
+- **Biological Nomenclature & Over-Branch Annotations**: Formats Latin binomials in italics while keeping taxonomic qualifiers (`cf.`, `genomosp.`, `complex`, `clade`, `group`, `nom. nud.`) and bracketed names upright, and renders internal branch labels centered over branches with a crisp white safety halo.
+- **Typography Presets, Scale Slider & Threaded Preview**: Added font-size presets paired with a `70%–180%` overall font scale slider and a background-computed, frustum-culled interactive preview canvas with native Win32 Save-As integration.
 
 ## What's New in v1.4.0
 - **Data Sync Reliability & SQLite Hardening**: Switched NCBI taxdump updates to an atomic backup-and-restore database swap with worker handle ordering and isolate crash monitoring, added connect/chunk timeouts, `Content-Length` truncation checks, 1 MB disk-backpressure flushing, corrupt/empty database auto-recovery, malformed-UTF-8 tolerance, and much faster parent-delta `compactImport` pruning.
@@ -86,7 +92,7 @@ flutter run
 1. Bump `version:` in `pubspec.yaml` and commit to `main`.
 2. Tag and push:
    ```bash
-   git tag v1.0.0
+   git tag v1.5.0
    git push origin main --tags
    ```
 3. The `.github/workflows/release.yml` workflow automatically builds Windows, macOS, and Android release artifacts and publishes them to GitHub Releases.

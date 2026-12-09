@@ -295,6 +295,26 @@ class TaxonomyController extends ChangeNotifier {
       canGoForward ? _getOrLoadNode(_history[_historyIndex + 1]) : null;
   int? get selectedTaxId => _selectedTaxId;
   TaxonDetails? get selectedDetails => _selectedDetails;
+  TaxonomyRepository? get repository => _repo;
+
+  /// Resolves the canonical rank order for [taxId], falling back to the
+  /// nearest ranked ancestor when [taxId] is unranked (`clade` / `no rank`).
+  int resolveEffectiveRankOrder(int taxId) {
+    final repo = _repo;
+    if (repo != null) {
+      final lineage = repo.getLineage(taxId);
+      for (var i = lineage.length - 1; i >= 0; i--) {
+        final order = taxonomicRankOrder(lineage[i].rank);
+        if (order != null) return order;
+      }
+      return 0;
+    }
+    final cached = _nodeCache[taxId];
+    if (cached != null) {
+      return taxonomicRankOrder(cached.rank) ?? 0;
+    }
+    return 0;
+  }
 
   Future<void> flushPendingPreferences() => _preferencesStore.flush();
 

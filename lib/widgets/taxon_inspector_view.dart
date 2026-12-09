@@ -214,6 +214,7 @@ class TaxonInspectorView extends StatefulWidget {
     required this.onAskGemini,
     required this.onOpenNcbiTaxonomy,
     required this.onShareTaxon,
+    this.onExportPdf,
     this.scrollController,
     this.focusNode,
     this.isCompact = false,
@@ -257,6 +258,10 @@ class TaxonInspectorView extends StatefulWidget {
     BuildContext feedbackContext,
     TaxonDetails details,
   ) onShareTaxon;
+  final Future<void> Function(
+    BuildContext feedbackContext,
+    TaxonNode taxon,
+  )? onExportPdf;
 
   @override
   State<TaxonInspectorView> createState() => _TaxonInspectorViewState();
@@ -1266,6 +1271,19 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
                 onPressed: () => widget.onShareTaxon(btnContext, details),
               ),
             ),
+            if (widget.onExportPdf != null)
+              Builder(
+                builder: (btnContext) => ActionChip(
+                  key: const ValueKey('inspector_export_pdf_chip'),
+                  tooltip:
+                      'Export cladogram as PDF (${formatPlatformShortcut('E', primary: true)})',
+                  avatar: const Icon(Icons.picture_as_pdf_outlined, size: 15),
+                  label: const Text('Export PDF'),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onPressed: () => widget.onExportPdf!(btnContext, selected),
+                ),
+              ),
           ],
         ),
       ],

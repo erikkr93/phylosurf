@@ -13,10 +13,12 @@ import 'services/kitten_model_manager.dart';
 import 'services/kitten_taxon_speech_service.dart';
 import 'services/macos_platform_bridge.dart';
 import 'services/taxon_speech_service.dart';
+import 'services/windows_platform_bridge.dart';
 import 'state/taxonomy_controller.dart';
 import 'utils/clipboard_helper.dart';
 import 'utils/external_links.dart';
 import 'utils/platform_shortcuts.dart';
+import 'widgets/cladogram_export_dialog.dart';
 import 'widgets/desktop_search_popover.dart';
 import 'widgets/mobile_sheets.dart';
 import 'widgets/taxon_inspector_view.dart';
@@ -186,6 +188,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   bool _spacePanUsed = false;
   bool _ignoreNextTreeTap = false;
   bool _wasEditableTextFocused = false;
+  bool _isExportDialogOpen = false;
   Object? _lastMacOsMenuSignature;
   List<PlatformMenuItem>? _cachedMacOsMenus;
 
@@ -754,6 +757,9 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         ): _copySelectedLineage,
         const SingleActivator(LogicalKeyboardKey.keyL, control: true): () =>
             _locateSelectedInTree(isWide: true),
+        if (WindowsPlatformBridge.isWindows)
+          const SingleActivator(LogicalKeyboardKey.keyE, control: true):
+              _exportSelectedCladogramPdf,
         const SingleActivator(
           LogicalKeyboardKey.keyE,
           control: true,
@@ -1692,6 +1698,9 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
               onAskGemini: _askGeminiForTaxon,
               onOpenNcbiTaxonomy: _openNcbiTaxonomy,
               onShareTaxon: _shareTaxon,
+              onExportPdf: WindowsPlatformBridge.isWindows
+                  ? _openExportPdfDialog
+                  : null,
             ),
           ),
         ],
@@ -2340,12 +2349,60 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
               _revealAndScroll(taxon.taxId, clearSearch: false);
             }
           : null,
+      onExportPdf: WindowsPlatformBridge.isWindows
+          ? () => _openExportPdfDialog(context, taxon)
+          : null,
       onPronounce: () => _toggleSpeakTaxon(context, taxon.scientificName),
       onToggleBookmark: () => _controller.toggleBookmark(taxon),
       onSearchGoogle: () => _searchGoogleName(context, taxon.scientificName),
       onAskGemini: () => _askGeminiForTaxon(context, taxon),
       onOpenNcbiTaxonomy: () => _openNcbiTaxonomy(context, taxon.taxId),
     );
+  }
+
+  void _exportSelectedCladogramPdf() {
+    if (!WindowsPlatformBridge.isWindows || !_controller.hasDatabase) return;
+    final selected = _controller.selectedDetails?.node;
+    if (selected == null) return;
+    unawaited(_openExportPdfDialog(context, selected));
+  }
+
+  Future<void> _openExportPdfDialog(
+    BuildContext feedbackContext,
+    TaxonNode taxon,
+  ) async {
+    if (_isExportDialogOpen || !_controller.hasDatabase) return;
+    _isExportDialogOpen = true;
+    try {
+      final result = await showCladogramExportDialog(
+        context: context,
+        controller: _controller,
+        rootTaxon: taxon,
+      );
+      if (result == null || !mounted) return;
+      final kb = (result.byteCount / 1024).ceil();
+      final formatTag = result.format.name.toUpperCase();
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'Exported cladogram $formatTag ($kb KB · ${result.stats.tipCount} tips)',
+            ),
+            action: SnackBarAction(
+              label: 'Show in Folder',
+              onPressed: () {
+                unawaited(
+                  WindowsPlatformBridge.revealInExplorer(result.outputPath),
+                );
+              },
+            ),
+          ),
+        );
+    } finally {
+      _isExportDialogOpen = false;
+    }
   }
 
   Future<void> _runDbSync({bool force = false, bool? compactImport}) async {

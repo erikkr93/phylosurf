@@ -834,6 +834,7 @@ Future<void> showTaxonDesktopContextMenu({
   VoidCallback? onCollapseSubtree,
   VoidCallback? onCollapseSiblings,
   VoidCallback? onLocateInTree,
+  VoidCallback? onExportPdf,
   String? lineageText,
 }) async {
   final overlay =
@@ -891,10 +892,21 @@ Future<void> showTaxonDesktopContextMenu({
           shortcut: formatPlatformShortcut('L', primary: true),
         ),
       ),
+    if (onExportPdf != null)
+      PopupMenuItem<String>(
+        height: itemHeight,
+        value: 'export_pdf',
+        child: _ContextMenuItemRow(
+          icon: Icons.picture_as_pdf_outlined,
+          label: 'Export cladogram as PDF…',
+          shortcut: formatPlatformShortcut('E', primary: true),
+        ),
+      ),
     if (onFocusClade != null ||
         onCollapseSubtree != null ||
         onCollapseSiblings != null ||
-        onLocateInTree != null)
+        onLocateInTree != null ||
+        onExportPdf != null)
       const PopupMenuDivider(height: dividerHeight),
     PopupMenuItem<String>(
       height: itemHeight,
@@ -993,6 +1005,8 @@ Future<void> showTaxonDesktopContextMenu({
       onCollapseSiblings?.call();
     case 'locate':
       onLocateInTree?.call();
+    case 'export_pdf':
+      onExportPdf?.call();
     case 'pronounce':
       onPronounce();
     case 'bookmark':
