@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ncbi_taxonomy_explorer/data/taxonomy_database.dart';
@@ -1475,5 +1476,262 @@ void main() {
       File(dbPath).deleteSync();
       expect(File(dbPath).existsSync(), isFalse);
     });
+  });
+
+  group('Bundled static Roboto fonts & sandbox-safe writes', () {
+    CladogramFontBundle loadBundledRoboto() {
+      Uint8List readFont(String name) =>
+          File(p.join('assets', 'fonts', name)).readAsBytesSync();
+      return CladogramFontBundle(
+        regular: readFont('Roboto-Regular.ttf'),
+        italic: readFont('Roboto-Italic.ttf'),
+        bold: readFont('Roboto-Bold.ttf'),
+        boldItalic: readFont('Roboto-BoldItalic.ttf'),
+      );
+    }
+
+    CladogramScene buildUnicodeScene() {
+      return const CladogramScene(
+        widthPt: 400,
+        heightPt: 260,
+        backgroundColorArgb: 0xFFFFFFFF,
+        dividerColorArgb: 0xFFE2E8F0,
+        headerRuleY: 48,
+        footerRuleY: 220,
+        marginPt: 20,
+        segments: <CladogramPathSegment>[],
+        dots: <CladogramNodeDot>[],
+        labels: <CladogramLabel>[
+          CladogramLabel(
+            text: 'Citrus × sinensis — clade · 1',
+            x: 40,
+            y: 120,
+            fontSize: 10,
+            colorArgb: 0xFF0F172A,
+            spans: <CladogramTextSpan>[
+              CladogramTextSpan(
+                text: 'Citrus',
+                colorArgb: 0xFF0F172A,
+                italic: true,
+              ),
+              CladogramTextSpan(
+                text: ' × ',
+                colorArgb: 0xFF64748B,
+              ),
+              CladogramTextSpan(
+                text: 'sinensis',
+                colorArgb: 0xFF0F172A,
+                italic: true,
+              ),
+              CladogramTextSpan(
+                text: ' — clade · 1',
+                colorArgb: 0xFF0F172A,
+                bold: true,
+                italic: true,
+              ),
+            ],
+          ),
+        ],
+        titleText: 'Citrus — Cladogram · 1',
+        subtitleText: 'Hybrid × Comparison · Vector',
+        footerLeftText: 'PhyloSurf — Taxonomy · 1',
+        footerRightText: '1 × 1',
+        showHeaderAndFooter: true,
+        stats: CladogramSceneStats(
+          rootName: 'Citrus',
+          rootRank: 'genus',
+          targetRank: 'species',
+          tipCount: 1,
+          totalNodes: 2,
+          maxDepth: 1,
+          truncatedByCap: false,
+          skippedRankLeafCount: 0,
+          widthPt: 400,
+          heightPt: 260,
+          effectiveFontSizePt: 10,
+          isCrowded: false,
+          clampedToMaxPageSize: false,
+        ),
+      );
+    }
+
+    test('detects OpenType fvar table and bundled Roboto TTFs are static', () {
+      // Synthetic sfnt header with 2 tables: 'cmap' and 'fvar'
+      final withFvar = Uint8List(12 + 2 * 16);
+      withFvar[4] = 0;
+      withFvar[5] = 2;
+      withFvar.setRange(12, 16, ascii.encode('cmap'));
+      withFvar.setRange(28, 32, ascii.encode('fvar'));
+      expect(CladogramPdfRenderer.hasOpenTypeFvarTable(withFvar), isTrue);
+
+      // Synthetic sfnt header without 'fvar'
+      final withoutFvar = Uint8List(12 + 2 * 16);
+      withoutFvar[4] = 0;
+      withoutFvar[5] = 2;
+      withoutFvar.setRange(12, 16, ascii.encode('cmap'));
+      withoutFvar.setRange(28, 32, ascii.encode('head'));
+      expect(CladogramPdfRenderer.hasOpenTypeFvarTable(withoutFvar), isFalse);
+
+      // Truncated / out-of-bounds headers return false safely
+      expect(CladogramPdfRenderer.hasOpenTypeFvarTable(Uint8List(8)), isFalse);
+      final badBounds = Uint8List(12 + 2 * 16);
+      badBounds[4] = 0;
+      badBounds[5] = 5;
+      expect(CladogramPdfRenderer.hasOpenTypeFvarTable(badBounds), isFalse);
+
+      for (final fileName in const [
+        'Roboto-Regular.ttf',
+        'Roboto-Italic.ttf',
+        'Roboto-Bold.ttf',
+        'Roboto-BoldItalic.ttf',
+      ]) {
+        final file = File(p.join('assets', 'fonts', fileName));
+        expect(file.existsSync(), isTrue, reason: 'Missing $fileName');
+        final bytes = file.readAsBytesSync();
+        expect(
+          CladogramPdfRenderer.hasOpenTypeFvarTable(bytes),
+          isFalse,
+          reason: '$fileName must be a static TTF without an fvar table',
+        );
+      }
+    });
+
+    test(
+      'embeds bundled static Roboto fonts with Unicode and rejects fvar or duplicate styles',
+      () async {
+        final bundle = loadBundledRoboto();
+        final scene = buildUnicodeScene();
+
+        final embeddedPdf = await CladogramPdfRenderer.renderToBytes(
+          scene,
+          allowSystemFonts: false,
+          compress: false,
+          bundledFonts: bundle,
+        );
+        final embeddedText = latin1.decode(embeddedPdf, allowInvalid: true);
+        expect(embeddedText, contains('/FontFile2'));
+        expect(embeddedText, isNot(contains('/BaseFont/Helvetica')));
+
+        // Reject when italic has a synthetic 'fvar' table -> falls back safely
+        final fvarItalic = Uint8List.fromList(bundle.italic);
+        fvarItalic.setRange(12, 16, ascii.encode('fvar'));
+        final fvarPdf = await CladogramPdfRenderer.renderToBytes(
+          scene,
+          allowSystemFonts: false,
+          compress: false,
+          bundledFonts: CladogramFontBundle(
+            regular: bundle.regular,
+            italic: fvarItalic,
+            bold: bundle.bold,
+            boldItalic: bundle.boldItalic,
+          ),
+        );
+        final fvarText = latin1.decode(fvarPdf, allowInvalid: true);
+        expect(fvarText, isNot(contains('/FontFile2')));
+        expect(fvarText, contains('/BaseFont/Helvetica'));
+        expect(fvarText, contains('Citrus - Cladogram | 1'));
+        expect(fvarText, contains('Hybrid x Comparison | Vector'));
+
+        // Reject when italic bytes are identical to regular -> falls back safely
+        final duplicatePdf = await CladogramPdfRenderer.renderToBytes(
+          scene,
+          allowSystemFonts: false,
+          compress: false,
+          bundledFonts: CladogramFontBundle(
+            regular: bundle.regular,
+            italic: bundle.regular,
+            bold: bundle.bold,
+            boldItalic: bundle.boldItalic,
+          ),
+        );
+        final duplicateText = latin1.decode(duplicatePdf, allowInvalid: true);
+        expect(duplicateText, isNot(contains('/FontFile2')));
+        expect(duplicateText, contains('/BaseFont/Helvetica'));
+      },
+    );
+
+    test(
+      'writeCladogramBytesAtomically overwrites cleanly and falls back on sandbox EPERM',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('phylosurf_write_');
+        addTearDown(() async {
+          if (tempDir.existsSync()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final outPath = p.join(tempDir.path, 'cladogram.pdf');
+        final firstBytes = Uint8List.fromList(ascii.encode('%PDF-1.5\nfirst\n'));
+        final secondBytes = Uint8List.fromList(ascii.encode('%PDF-1.5\nsecond\n'));
+
+        await writeCladogramBytesAtomically(outPath, firstBytes);
+        expect(File(outPath).readAsBytesSync(), firstBytes);
+
+        // Overwrite atomically and verify no stray .tmp.* files remain
+        await writeCladogramBytesAtomically(outPath, secondBytes);
+        expect(File(outPath).readAsBytesSync(), secondBytes);
+        expect(
+          tempDir.listSync().where((e) => p.basename(e.path).contains('.tmp.')),
+          isEmpty,
+        );
+
+        // Simulate macOS App Sandbox Powerbox EPERM on sibling temp file write
+        final fallbackBytes = Uint8List.fromList(ascii.encode('%PDF-1.5\nsandbox\n'));
+        await writeCladogramBytesAtomically(
+          outPath,
+          fallbackBytes,
+          beforeTempWriteForTest: (tempFile) async {
+            throw FileSystemException(
+              'Operation not permitted',
+              tempFile.path,
+              const OSError('EPERM', 1),
+            );
+          },
+        );
+        expect(File(outPath).readAsBytesSync(), fallbackBytes);
+        expect(
+          tempDir.listSync().where((e) => p.basename(e.path).contains('.tmp.')),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'CladogramExportWorker transfers bundledFonts across isolates cleanly',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('phylosurf_worker_fonts_');
+        addTearDown(() async {
+          if (tempDir.existsSync()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final dbPath = p.join(tempDir.path, 'taxonomy.db');
+        final repo = _buildSampleRepo(filePath: dbPath);
+        repo.close();
+
+        final worker = CladogramExportWorker(
+          dbPath: dbPath,
+          bundledFonts: loadBundledRoboto(),
+        );
+        addTearDown(worker.close);
+
+        final outPath = p.join(tempDir.path, 'with_bundled_fonts.pdf');
+        final result = await worker.exportToPdf(
+          config: const CladogramExportConfig(
+            rootTaxId: 40674,
+            targetRank: 'species',
+            layoutType: CladogramLayoutType.conventional,
+          ),
+          outputPath: outPath,
+        );
+        expect(result.byteCount, greaterThan(500));
+        expect(File(outPath).existsSync(), isTrue);
+        final header = ascii.decode(
+          File(outPath).readAsBytesSync().sublist(0, 7),
+        );
+        expect(header, '%PDF-1.');
+      },
+    );
   });
 }

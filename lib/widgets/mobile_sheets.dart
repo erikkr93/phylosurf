@@ -1093,6 +1093,7 @@ Future<void> showTaxonQuickActionsSheet({
   required VoidCallback onAskGemini,
   required VoidCallback onOpenNcbiTaxonomy,
   VoidCallback? onLocateInTree,
+  VoidCallback? onExportPdf,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -1154,6 +1155,15 @@ Future<void> showTaxonQuickActionsSheet({
                 onTap: () {
                   Navigator.of(sheetContext).pop();
                   onLocateInTree();
+                },
+              ),
+            if (onExportPdf != null)
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined),
+                title: const Text('Export cladogram (PDF / SVG)'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  onExportPdf();
                 },
               ),
             ListTile(

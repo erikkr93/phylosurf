@@ -1,14 +1,21 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:sqlite3/sqlite3.dart';
 
+import '../scanner/ocr_models.dart';
 import 'dmp_parser.dart';
 import 'fuzzy_scorer.dart';
 import 'models.dart';
 import 'taxon_filter.dart';
 
 final RegExp _whitespacePattern = RegExp(r'\s+');
+final RegExp _squareBracketsPattern = RegExp(r'[\[\]]');
+final RegExp _abbreviatedBinomialPattern = RegExp(
+  r'^([A-Za-z])(?:\.\s*|\s+)([A-Za-z]{3,})$',
+);
+final RegExp _asciiLettersOnlyPattern = RegExp(r'^[A-Za-z]+$');
 final RegExp _taxIdPrefixPattern = RegExp(
   r'^(?:taxid\s*:|ncbi\s*:|#)\s*',
   caseSensitive: false,
@@ -19,6 +26,25 @@ class TaxonomyRepository {
   TaxonomyRepository(this.db, {this.dbPath = ''});
 
   static final int _speciesRankOrder = taxonomicRankOrder('species')!;
+  static const int _scanExactBatchSize = 200;
+  static const int _maxAbbreviatedQueriesPerFrame = 6;
+  static const int _maxAbbreviatedMatchesPerQuery = 3;
+  static const int _maxTypoQueriesPerFrame = 5;
+  static const Set<String> _preferredDisambiguatingClades = {
+    'Viridiplantae',
+    'Metazoa',
+    'Fungi',
+    'Bacteria',
+    'Archaea',
+    'Viruses',
+  };
+  static const Set<String> _highLevelCladeRanks = {
+    'superkingdom',
+    'domain',
+    'realm',
+    'kingdom',
+    'phylum',
+  };
 
   final Database db;
   final String dbPath;
@@ -1055,6 +1081,635 @@ class TaxonomyRepository {
     return sorted;
   }
 
+  /// Resolves a frame's extracted OCR Latin-name candidates in four passes:
+  /// exact B-tree batch lookup, abbreviated binomial expansion, strict
+  /// Damerau-Levenshtein typo fallback, and homonym clade disambiguation.
+  List<ScannedTaxonMatch> resolveScannedCandidates(
+    List<ScanLookupQuery> queries, {
+    bool hideNonSpecific = true,
+    bool hideSubspecies = true,
+  }) {
+    if (queries.isEmpty) return const [];
+
+    final dedupedQueries = <ScanLookupQuery>[];
+    final seenQueryKeys = <(String, ScanCandidateKind)>{};
+    for (final q in queries) {
+      if (seenQueryKeys.add((q.candidateKey, q.kind))) {
+        dedupedQueries.add(q);
+      }
+    }
+    if (dedupedQueries.isEmpty) return const [];
+
+    final nonSpecificClause = hideNonSpecific
+        ? nonSpecificSqlExclusionClause('nd.scientific_name')
+        : '';
+    final subspeciesSqlClause = hideSubspecies
+        ? infraspecificRankSqlExclusionClause('nd.rank')
+        : '';
+    final belowSpeciesCache = <int, bool>{};
+    bool isHiddenSubspecies(int taxId, String rank) {
+      if (!hideSubspecies) return false;
+      return belowSpeciesCache.putIfAbsent(
+        taxId,
+        () => _isNodeBelowSpecies(taxId, rank),
+      );
+    }
+
+    final hitsByQuery = <(String, ScanCandidateKind), List<_ScanCandidateHit>>{};
+
+    // Pass 1: Exact batched B-tree lookup via idx_names_txt_nocase.
+    _resolveExactScanBatch(
+      dedupedQueries: dedupedQueries,
+      nonSpecificClause: nonSpecificClause,
+      subspeciesSqlClause: subspeciesSqlClause,
+      isHiddenSubspecies: isHiddenSubspecies,
+      hitsByQuery: hitsByQuery,
+    );
+
+    // Pass 2: Abbreviated binomial lookup (e.g. "E. coli"), capped at 6/frame.
+    var abbreviatedCount = 0;
+    for (final query in dedupedQueries) {
+      if (query.kind != ScanCandidateKind.abbreviatedBinomial) continue;
+      if (abbreviatedCount >= _maxAbbreviatedQueriesPerFrame) break;
+      final parsed = _parseAbbreviatedBinomial(query.text);
+      if (parsed == null) continue;
+      abbreviatedCount++;
+
+      final hits = _resolveAbbreviatedScanBinomial(
+        initial: parsed.initial,
+        epithet: parsed.epithet,
+        nonSpecificClause: nonSpecificClause,
+        isHiddenSubspecies: isHiddenSubspecies,
+      );
+      if (hits.isNotEmpty) {
+        hitsByQuery[(query.candidateKey, query.kind)] = hits;
+      }
+    }
+
+    // Pass 3: Strict italic-OCR typo fallback for unmatched 2-word binomials.
+    var typoCount = 0;
+    for (final query in dedupedQueries) {
+      if (query.kind != ScanCandidateKind.binomial) continue;
+      final queryKey = (query.candidateKey, query.kind);
+      if (hitsByQuery[queryKey]?.isNotEmpty ?? false) continue;
+      if (typoCount >= _maxTypoQueriesPerFrame) break;
+
+      final normalized = _normalizeSpaces(query.text);
+      final words = normalized.split(' ');
+      if (words.length != 2 ||
+          words[0].length < 4 ||
+          words[1].length < 4 ||
+          normalized.length < 9) {
+        continue;
+      }
+      final wordGroups = _buildSelectiveTypoWordGroups(normalized);
+      if (wordGroups.length != 2) continue;
+      typoCount++;
+
+      final typoHit = _resolveTypoScanBinomial(
+        normalizedQuery: normalized,
+        wordGroups: wordGroups,
+        nonSpecificClause: nonSpecificClause,
+        subspeciesSqlClause: subspeciesSqlClause,
+        isHiddenSubspecies: isHiddenSubspecies,
+      );
+      if (typoHit != null) {
+        hitsByQuery[queryKey] = [typoHit];
+      }
+    }
+
+    // Assemble deduplicated matches per (candidateKey, taxId) in query order.
+    final dedupedMatches = <(String, int), ScannedTaxonMatch>{};
+    for (final query in dedupedQueries) {
+      final hits = hitsByQuery[(query.candidateKey, query.kind)];
+      if (hits == null || hits.isEmpty) continue;
+      for (final hit in hits) {
+        final match = ScannedTaxonMatch(
+          candidateKey: query.candidateKey,
+          taxId: hit.taxId,
+          matchedName: hit.matchedName,
+          nameClass: hit.nameClass,
+          scientificName: hit.scientificName,
+          rank: hit.rank,
+          parentName: hit.parentName,
+          isFuzzyMatch: hit.isFuzzyMatch,
+        );
+        final key = (query.candidateKey, hit.taxId);
+        final existing = dedupedMatches[key];
+        if (existing == null || _shouldReplaceMatch(existing, match)) {
+          dedupedMatches[key] = match;
+        }
+      }
+    }
+
+    if (dedupedMatches.isEmpty) return const [];
+
+    // Pass 4: Homonym clade disambiguation.
+    return _disambiguateScanHomonyms(dedupedMatches.values.toList());
+  }
+
+  void _resolveExactScanBatch({
+    required List<ScanLookupQuery> dedupedQueries,
+    required String nonSpecificClause,
+    required String subspeciesSqlClause,
+    required bool Function(int taxId, String rank) isHiddenSubspecies,
+    required Map<(String, ScanCandidateKind), List<_ScanCandidateHit>>
+        hitsByQuery,
+  }) {
+    final lookupBindingsByLower = <String, String>{};
+    final queriesByLookupLower = <String, List<ScanLookupQuery>>{};
+
+    void registerLookup(String term, ScanLookupQuery query) {
+      final lower = term.toLowerCase();
+      lookupBindingsByLower.putIfAbsent(lower, () => term);
+      final bucket = queriesByLookupLower.putIfAbsent(lower, () => []);
+      if (!bucket.contains(query)) {
+        bucket.add(query);
+      }
+    }
+
+    for (final query in dedupedQueries) {
+      if (query.kind == ScanCandidateKind.abbreviatedBinomial) continue;
+      final normalized = _normalizeSpaces(query.text);
+      if (normalized.isEmpty) continue;
+      registerLookup(normalized, query);
+
+      final words = normalized.split(' ');
+      if (words.length >= 2 && !normalized.startsWith('[')) {
+        final bracketed = '[${words.first}] ${words.sublist(1).join(' ')}';
+        registerLookup(bracketed, query);
+      }
+    }
+
+    if (lookupBindingsByLower.isEmpty) return;
+
+    final lookupTerms = lookupBindingsByLower.values.toList(growable: false);
+    final perQueryHits =
+        <(String, ScanCandidateKind), Map<int, _ScanCandidateHit>>{};
+
+    for (var offset = 0;
+        offset < lookupTerms.length;
+        offset += _scanExactBatchSize) {
+      final end = math.min(offset + _scanExactBatchSize, lookupTerms.length);
+      final chunk = lookupTerms.sublist(offset, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+
+      final rows = db.select(
+        '''
+        SELECT n.name_txt, n.name_class, nd.tax_id, nd.parent_tax_id,
+               nd.scientific_name, nd.rank, p.scientific_name AS parent_name
+        FROM names n
+        JOIN nodes nd ON nd.tax_id = n.tax_id
+        LEFT JOIN nodes p ON p.tax_id = nd.parent_tax_id
+        WHERE n.name_txt COLLATE NOCASE IN ($placeholders)
+          AND n.name_class IN ('scientific name', 'synonym', 'equivalent name')
+          $nonSpecificClause
+          $subspeciesSqlClause;
+        ''',
+        chunk,
+      );
+
+      for (final r in rows) {
+        final taxId = r['tax_id'] as int;
+        final rank = r['rank'] as String;
+        if (isHiddenSubspecies(taxId, rank)) continue;
+
+        final nameTxt = r['name_txt'] as String;
+        final normRowLower = _normalizeSpaces(nameTxt).toLowerCase();
+        final matchedQueries = <ScanLookupQuery>{
+          ...?queriesByLookupLower[normRowLower],
+        };
+        if (normRowLower.contains('[') || normRowLower.contains(']')) {
+          final debracketed = _normalizeSpaces(
+            normRowLower.replaceAll(_squareBracketsPattern, ''),
+          );
+          final fallback = queriesByLookupLower[debracketed];
+          if (fallback != null) {
+            matchedQueries.addAll(fallback);
+          }
+        }
+        if (matchedQueries.isEmpty) continue;
+
+        final scientificName = r['scientific_name'] as String;
+        final hit = _ScanCandidateHit.fromSql(r);
+
+        for (final query in matchedQueries) {
+          if (query.kind == ScanCandidateKind.uninomial) {
+            final rankLower = rank.trim().toLowerCase();
+            if (rankLower == 'species' ||
+                isInfraspecificRank(rank) ||
+                scientificName.contains(' ')) {
+              continue;
+            }
+          }
+
+          final bucket = perQueryHits.putIfAbsent(
+            (query.candidateKey, query.kind),
+            () => <int, _ScanCandidateHit>{},
+          );
+          final existing = bucket[taxId];
+          if (existing == null ||
+              _scanNameClassPriority(hit.nameClass) >
+                  _scanNameClassPriority(existing.nameClass)) {
+            bucket[taxId] = hit;
+          }
+        }
+      }
+    }
+
+    for (final entry in perQueryHits.entries) {
+      final list = entry.value.values.toList()
+        ..sort((a, b) {
+          final clsCmp = _scanNameClassPriority(b.nameClass)
+              .compareTo(_scanNameClassPriority(a.nameClass));
+          if (clsCmp != 0) return clsCmp;
+          final rankCmp = (taxonomicRankOrder(a.rank) ?? 999)
+              .compareTo(taxonomicRankOrder(b.rank) ?? 999);
+          if (rankCmp != 0) return rankCmp;
+          return a.taxId.compareTo(b.taxId);
+        });
+      hitsByQuery[entry.key] = list;
+    }
+  }
+
+  List<_ScanCandidateHit> _resolveAbbreviatedScanBinomial({
+    required String initial,
+    required String epithet,
+    required String nonSpecificClause,
+    required bool Function(int taxId, String rank) isHiddenSubspecies,
+  }) {
+    final bounds = _prefixRangeBounds(initial);
+    if (bounds == null) return const [];
+
+    final escapedFtsEpithet = epithet.replaceAll('"', '""');
+    final escapedLikeEpithet = _escapeSqlLike(epithet);
+
+    final rows = db.select(
+      '''
+      SELECT n.name_txt, n.name_class, nd.tax_id, nd.parent_tax_id,
+             nd.scientific_name, nd.rank, p.scientific_name AS parent_name
+      FROM names_fts f
+      JOIN names n ON n.id = f.rowid
+      JOIN nodes nd ON nd.tax_id = n.tax_id
+      LEFT JOIN nodes p ON p.tax_id = nd.parent_tax_id
+      WHERE names_fts MATCH ?
+        AND n.name_txt >= ? COLLATE NOCASE
+        AND n.name_txt < ? COLLATE NOCASE
+        AND LOWER(nd.rank) = 'species'
+        AND n.name_class = 'scientific name'
+        AND LOWER(n.name_txt) LIKE ? ESCAPE '\\'
+        $nonSpecificClause
+      LIMIT 16;
+      ''',
+      [
+        '" $escapedFtsEpithet"',
+        bounds.lower,
+        bounds.upper,
+        '% $escapedLikeEpithet',
+      ],
+    );
+
+    final byTaxId = <int, _ScanCandidateHit>{};
+    for (final r in rows) {
+      final taxId = r['tax_id'] as int;
+      final rank = r['rank'] as String;
+      if (isHiddenSubspecies(taxId, rank)) continue;
+
+      final nameTxt = r['name_txt'] as String;
+      final words = _normalizeSpaces(nameTxt).split(' ');
+      if (words.length != 2) continue;
+      if (!words[0].toLowerCase().startsWith(initial)) continue;
+      if (words[1].toLowerCase() != epithet) continue;
+
+      byTaxId.putIfAbsent(taxId, () => _ScanCandidateHit.fromSql(r));
+    }
+    if (byTaxId.isEmpty) return const [];
+
+    final sorted = byTaxId.values.toList()
+      ..sort((a, b) {
+        final aGenus = _normalizeSpaces(a.matchedName).split(' ').first;
+        final bGenus = _normalizeSpaces(b.matchedName).split(' ').first;
+        final aCanonical = _asciiLettersOnlyPattern.hasMatch(aGenus);
+        final bCanonical = _asciiLettersOnlyPattern.hasMatch(bGenus);
+        if (aCanonical != bCanonical) {
+          return aCanonical ? -1 : 1;
+        }
+        final lenCmp = aGenus.length.compareTo(bGenus.length);
+        if (lenCmp != 0) return lenCmp;
+        final nameCmp =
+            a.scientificName.toLowerCase().compareTo(b.scientificName.toLowerCase());
+        if (nameCmp != 0) return nameCmp;
+        return a.taxId.compareTo(b.taxId);
+      });
+
+    if (sorted.length > _maxAbbreviatedMatchesPerQuery) {
+      return sorted.sublist(0, _maxAbbreviatedMatchesPerQuery);
+    }
+    return sorted;
+  }
+
+  _ScanCandidateHit? _resolveTypoScanBinomial({
+    required String normalizedQuery,
+    required List<String> wordGroups,
+    required String nonSpecificClause,
+    required String subspeciesSqlClause,
+    required bool Function(int taxId, String rank) isHiddenSubspecies,
+  }) {
+    final queryLower = normalizedQuery.toLowerCase();
+    final maxEdits = queryLower.length >= 13 ? 2 : 1;
+    final matchExpr = '${wordGroups[0]} AND ${wordGroups[1]}';
+
+    final rows = db.select(
+      '''
+      SELECT n.name_txt, n.name_class, nd.tax_id, nd.parent_tax_id,
+             nd.scientific_name, nd.rank, p.scientific_name AS parent_name
+      FROM names_fts f
+      JOIN names n ON n.id = f.rowid
+      JOIN nodes nd ON nd.tax_id = n.tax_id
+      LEFT JOIN nodes p ON p.tax_id = nd.parent_tax_id
+      WHERE names_fts MATCH ?
+        AND n.name_class IN ('scientific name', 'synonym')
+        $nonSpecificClause
+        $subspeciesSqlClause
+      LIMIT 60;
+      ''',
+      [matchExpr],
+    );
+
+    _ScanCandidateHit? bestHit;
+    var bestDist = maxEdits + 1;
+
+    for (final r in rows) {
+      final taxId = r['tax_id'] as int;
+      final rank = r['rank'] as String;
+      if (isHiddenSubspecies(taxId, rank)) continue;
+
+      final nameTxt = r['name_txt'] as String;
+      final candidateLower = _normalizeSpaces(nameTxt).toLowerCase();
+      if (candidateLower.isEmpty ||
+          candidateLower.codeUnitAt(0) != queryLower.codeUnitAt(0)) {
+        continue;
+      }
+
+      final dist = damerauLevenshtein(queryLower, candidateLower);
+      if (dist > maxEdits) continue;
+
+      final candidate = _ScanCandidateHit.fromSql(r, isFuzzyMatch: true);
+      if (bestHit == null ||
+          _isBetterTypoHit(
+            candidate: candidate,
+            candidateDist: dist,
+            currentBest: bestHit,
+            currentBestDist: bestDist,
+          )) {
+        bestHit = candidate;
+        bestDist = dist;
+      }
+    }
+
+    return bestHit;
+  }
+
+  List<ScannedTaxonMatch> _disambiguateScanHomonyms(
+    List<ScannedTaxonMatch> matches,
+  ) {
+    final taxIdsByCandidateKey = <String, Set<int>>{};
+    final taxIdsBySciName = <String, Set<int>>{};
+
+    for (final m in matches) {
+      taxIdsByCandidateKey
+          .putIfAbsent(m.candidateKey, () => <int>{})
+          .add(m.taxId);
+      taxIdsBySciName
+          .putIfAbsent(m.scientificName.toLowerCase(), () => <int>{})
+          .add(m.taxId);
+    }
+
+    bool needsDisambiguation(ScannedTaxonMatch m) {
+      return (taxIdsByCandidateKey[m.candidateKey]?.length ?? 0) > 1 ||
+          (taxIdsBySciName[m.scientificName.toLowerCase()]?.length ?? 0) > 1;
+    }
+
+    final collidingTaxIds = <int>{};
+    for (final m in matches) {
+      if (needsDisambiguation(m)) {
+        collidingTaxIds.add(m.taxId);
+      }
+    }
+    if (collidingTaxIds.isEmpty) {
+      return matches;
+    }
+
+    final lineageCache = <int, List<TaxonNode>>{};
+    final cladeByTaxId = <int, String?>{};
+    for (final taxId in collidingTaxIds) {
+      final lineage = lineageCache.putIfAbsent(taxId, () => getLineage(taxId));
+      cladeByTaxId[taxId] = _pickHighLevelCladeLabel(taxId, lineage);
+    }
+
+    // Refine any collision group whose distinct taxa still received the same
+    // clade label (e.g. two animal genera both initially labeled "Metazoa").
+    void refineCollidingGroup(Set<int> groupTaxIds) {
+      if (groupTaxIds.length <= 1) return;
+      final byLabel = <String, List<int>>{};
+      for (final taxId in groupTaxIds) {
+        final label = cladeByTaxId[taxId];
+        if (label == null) continue;
+        byLabel.putIfAbsent(label, () => []).add(taxId);
+      }
+      for (final tied in byLabel.values) {
+        if (tied.length <= 1) continue;
+        final refined = _refineCollidingCladeLabels(tied, lineageCache);
+        for (final entry in refined.entries) {
+          cladeByTaxId[entry.key] = entry.value;
+        }
+      }
+    }
+
+    for (final group in taxIdsByCandidateKey.values) {
+      refineCollidingGroup(group);
+    }
+    for (final group in taxIdsBySciName.values) {
+      refineCollidingGroup(group);
+    }
+
+    return matches
+        .map((m) {
+          if (!needsDisambiguation(m)) return m;
+          final clade = cladeByTaxId[m.taxId];
+          if (clade == null || clade.isEmpty) return m;
+          return m.copyWith(disambiguatingClade: clade);
+        })
+        .toList(growable: false);
+  }
+
+  static String? _pickHighLevelCladeLabel(int taxId, List<TaxonNode> lineage) {
+    if (lineage.isEmpty) return null;
+
+    bool isRootOrCellular(TaxonNode node) {
+      if (node.taxId == 1) return true;
+      return node.scientificName.trim().toLowerCase() == 'cellular organisms';
+    }
+
+    String? findMatch({
+      required bool strictAncestorsOnly,
+      required bool Function(TaxonNode node) predicate,
+    }) {
+      for (final node in lineage) {
+        if (strictAncestorsOnly && node.taxId == taxId) continue;
+        if (isRootOrCellular(node)) continue;
+        if (node.scientificName.trim().isEmpty) continue;
+        if (predicate(node)) {
+          return node.scientificName;
+        }
+      }
+      return null;
+    }
+
+    return findMatch(
+          strictAncestorsOnly: true,
+          predicate: (n) =>
+              _preferredDisambiguatingClades.contains(n.scientificName),
+        ) ??
+        findMatch(
+          strictAncestorsOnly: false,
+          predicate: (n) =>
+              _preferredDisambiguatingClades.contains(n.scientificName),
+        ) ??
+        findMatch(
+          strictAncestorsOnly: true,
+          predicate: (n) =>
+              _highLevelCladeRanks.contains(n.rank.trim().toLowerCase()),
+        ) ??
+        findMatch(
+          strictAncestorsOnly: false,
+          predicate: (n) =>
+              _highLevelCladeRanks.contains(n.rank.trim().toLowerCase()),
+        ) ??
+        findMatch(strictAncestorsOnly: true, predicate: (_) => true) ??
+        findMatch(strictAncestorsOnly: false, predicate: (_) => true);
+  }
+
+  static Map<int, String> _refineCollidingCladeLabels(
+    List<int> taxIds,
+    Map<int, List<TaxonNode>> lineageCache,
+  ) {
+    final lineages = <int, List<TaxonNode>>{
+      for (final id in taxIds)
+        if ((lineageCache[id] ?? const []).isNotEmpty) id: lineageCache[id]!,
+    };
+    if (lineages.length < 2) return const {};
+
+    final minLen = lineages.values
+        .map((l) => l.length)
+        .reduce((a, b) => math.min(a, b));
+    var commonPrefix = 0;
+    while (commonPrefix < minLen) {
+      final firstId = lineages.values.first[commonPrefix].taxId;
+      final allSame =
+          lineages.values.every((l) => l[commonPrefix].taxId == firstId);
+      if (!allSame) break;
+      commonPrefix++;
+    }
+
+    final refined = <int, String>{};
+    for (final entry in lineages.entries) {
+      final id = entry.key;
+      final lineage = entry.value;
+      if (commonPrefix >= lineage.length) continue;
+
+      String? picked;
+      for (var i = commonPrefix; i < lineage.length; i++) {
+        final node = lineage[i];
+        if (node.taxId == id && i + 1 < lineage.length) continue;
+        final rankLower = node.rank.trim().toLowerCase();
+        if (rankLower.isNotEmpty &&
+            rankLower != 'no rank' &&
+            rankLower != 'clade' &&
+            node.taxId != id) {
+          picked = node.scientificName;
+          break;
+        }
+      }
+      picked ??= lineage[commonPrefix].taxId != id
+          ? lineage[commonPrefix].scientificName
+          : null;
+      if (picked != null && picked.isNotEmpty) {
+        refined[id] = picked;
+      }
+    }
+
+    if (refined.length < 2 || refined.values.toSet().length < 2) {
+      return const {};
+    }
+    return refined;
+  }
+
+  static bool _shouldReplaceMatch(
+    ScannedTaxonMatch existing,
+    ScannedTaxonMatch candidate,
+  ) {
+    if (existing.isFuzzyMatch != candidate.isFuzzyMatch) {
+      return !candidate.isFuzzyMatch;
+    }
+    return _scanNameClassPriority(candidate.nameClass) >
+        _scanNameClassPriority(existing.nameClass);
+  }
+
+  static bool _isBetterTypoHit({
+    required _ScanCandidateHit candidate,
+    required int candidateDist,
+    required _ScanCandidateHit currentBest,
+    required int currentBestDist,
+  }) {
+    if (candidateDist != currentBestDist) {
+      return candidateDist < currentBestDist;
+    }
+    final candPriority = _scanNameClassPriority(candidate.nameClass);
+    final bestPriority = _scanNameClassPriority(currentBest.nameClass);
+    if (candPriority != bestPriority) {
+      return candPriority > bestPriority;
+    }
+    final candRank = taxonomicRankOrder(candidate.rank) ?? 999;
+    final bestRank = taxonomicRankOrder(currentBest.rank) ?? 999;
+    if (candRank != bestRank) {
+      return candRank < bestRank;
+    }
+    return candidate.taxId < currentBest.taxId;
+  }
+
+  static int _scanNameClassPriority(String nameClass) {
+    return switch (nameClass.trim().toLowerCase()) {
+      'scientific name' => 3,
+      'synonym' => 2,
+      'equivalent name' => 1,
+      _ => 0,
+    };
+  }
+
+  static ({String initial, String epithet})? _parseAbbreviatedBinomial(
+    String rawText,
+  ) {
+    final trimmed = _normalizeSpaces(rawText);
+    final match = _abbreviatedBinomialPattern.firstMatch(trimmed);
+    if (match == null) return null;
+    final initial = match.group(1)!.toLowerCase();
+    final epithet = match.group(2)!.toLowerCase();
+    if (epithet.length < 3) return null;
+    return (initial: initial, epithet: epithet);
+  }
+
+  static String _normalizeSpaces(String value) {
+    return value.trim().replaceAll(_whitespacePattern, ' ');
+  }
+
+  static String _escapeSqlLike(String value) {
+    return value
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
+  }
+
   static int? _tryParseTaxIdQuery(String trimmedQuery) {
     final stripped = trimmedQuery.replaceFirst(_taxIdPrefixPattern, '').trim();
     if (stripped.isEmpty || !_asciiDigitsPattern.hasMatch(stripped)) {
@@ -1234,4 +1889,44 @@ class _CandidateRow {
   final String nameClass;
   final String scientificName;
   final String rank;
+}
+
+class _ScanCandidateHit {
+  const _ScanCandidateHit({
+    required this.taxId,
+    required this.matchedName,
+    required this.nameClass,
+    required this.scientificName,
+    required this.rank,
+    this.parentName,
+    this.isFuzzyMatch = false,
+  });
+
+  factory _ScanCandidateHit.fromSql(Row r, {bool isFuzzyMatch = false}) {
+    final taxId = r['tax_id'] as int;
+    final parentTaxId = r['parent_tax_id'] as int;
+    final rawParent = r['parent_name'] as String?;
+    final parentName = (taxId != parentTaxId &&
+            rawParent != null &&
+            rawParent.isNotEmpty)
+        ? rawParent
+        : null;
+    return _ScanCandidateHit(
+      taxId: taxId,
+      matchedName: r['name_txt'] as String,
+      nameClass: r['name_class'] as String,
+      scientificName: r['scientific_name'] as String,
+      rank: r['rank'] as String,
+      parentName: parentName,
+      isFuzzyMatch: isFuzzyMatch,
+    );
+  }
+
+  final int taxId;
+  final String matchedName;
+  final String nameClass;
+  final String scientificName;
+  final String rank;
+  final String? parentName;
+  final bool isFuzzyMatch;
 }

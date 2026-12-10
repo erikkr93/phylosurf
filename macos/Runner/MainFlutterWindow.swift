@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import UniformTypeIdentifiers
 
 class MainFlutterWindow: NSWindow {
   private var platformChannel: FlutterMethodChannel?
@@ -102,6 +103,43 @@ class MainFlutterWindow: NSWindow {
       }
       NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
       result(true)
+
+    case "savePdfFile", "saveSvgFile":
+      let suggestedName = args?["suggestedName"] as? String
+      let title = args?["title"] as? String
+      let isSvg = call.method == "saveSvgFile"
+      DispatchQueue.main.async {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [isSvg ? .svg : .pdf]
+        if let suggestedName = suggestedName, !suggestedName.isEmpty {
+          panel.nameFieldStringValue = suggestedName
+        }
+        if let title = title, !title.isEmpty {
+          panel.title = title
+          panel.message = title
+        } else {
+          panel.message = "Choose where to save your cladogram"
+        }
+        if self.isVisible {
+          panel.beginSheetModal(for: self) { response in
+            result(response == .OK ? panel.url?.path : nil)
+          }
+        } else {
+          let response = panel.runModal()
+          result(response == .OK ? panel.url?.path : nil)
+        }
+      }
+
+    case "openFile":
+      guard let path = args?["path"] as? String,
+            !path.isEmpty,
+            FileManager.default.fileExists(atPath: path) else {
+        result(false)
+        return
+      }
+      result(NSWorkspace.shared.open(URL(fileURLWithPath: path)))
 
     case "closeWindow":
       self.performClose(nil)

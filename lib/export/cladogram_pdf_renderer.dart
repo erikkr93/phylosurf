@@ -7,6 +7,24 @@ import 'package:vector_math/vector_math_64.dart';
 
 import 'cladogram_models.dart';
 
+/// In-memory TrueType font bytes for the 4 font styles used by [CladogramPdfRenderer].
+///
+/// Must contain static (non-variable) TrueType fonts without an OpenType `fvar`
+/// table, since `package:pdf`'s TTF loader does not support variable fonts.
+class CladogramFontBundle {
+  const CladogramFontBundle({
+    required this.regular,
+    required this.italic,
+    required this.bold,
+    required this.boldItalic,
+  });
+
+  final Uint8List regular;
+  final Uint8List italic;
+  final Uint8List bold;
+  final Uint8List boldItalic;
+}
+
 /// Renders a [CladogramScene] into a true-vector PDF document using `package:pdf`.
 ///
 /// Supports annular clade background wedges, exact cubic-Bezier circular arcs,
@@ -17,10 +35,29 @@ import 'cladogram_models.dart';
 class CladogramPdfRenderer {
   const CladogramPdfRenderer._();
 
+  /// Returns `true` if [bytes] begins with an OpenType sfnt table directory
+  /// containing an `'fvar'` (variable font) table.
+  static bool hasOpenTypeFvarTable(Uint8List bytes) {
+    if (bytes.length < 12) return false;
+    final numTables = (bytes[4] << 8) | bytes[5];
+    if (12 + numTables * 16 > bytes.length) return false;
+    for (var i = 0; i < numTables; i++) {
+      final offset = 12 + i * 16;
+      if (bytes[offset] == 0x66 &&
+          bytes[offset + 1] == 0x76 &&
+          bytes[offset + 2] == 0x61 &&
+          bytes[offset + 3] == 0x72) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static Future<Uint8List> renderToBytes(
     CladogramScene scene, {
     bool allowSystemFonts = true,
     bool compress = true,
+    CladogramFontBundle? bundledFonts,
   }) async {
     final doc = PdfDocument(
       compress: compress,
@@ -48,6 +85,7 @@ class CladogramPdfRenderer {
       needsItalic: needsItalic,
       needsBold: needsBold,
       needsBoldItalic: needsBoldItalic,
+      bundledFonts: bundledFonts,
     );
     const maxPdfMediaBoxPt = 14000.0;
     final maxSceneDim = math.max(scene.widthPt, scene.heightPt);
@@ -508,6 +546,7 @@ class CladogramPdfRenderer {
     required bool needsItalic,
     required bool needsBold,
     required bool needsBoldItalic,
+    CladogramFontBundle? bundledFonts,
   }) {
     if (allowSystemFonts) {
       final candidateSets = <(String, String, String, String)>[];
@@ -541,6 +580,27 @@ class CladogramPdfRenderer {
             '/Library/Fonts/Arial Italic.ttf',
             '/Library/Fonts/Arial Bold.ttf',
             '/Library/Fonts/Arial Bold Italic.ttf',
+          ),
+          (
+            '/System/Library/Fonts/Supplemental/Verdana.ttf',
+            '/System/Library/Fonts/Supplemental/Verdana Italic.ttf',
+            '/System/Library/Fonts/Supplemental/Verdana Bold.ttf',
+            '/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf',
+          ),
+          (
+            '/System/Library/Fonts/Supplemental/Trebuchet MS.ttf',
+            '/System/Library/Fonts/Supplemental/Trebuchet MS Italic.ttf',
+            '/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf',
+            '/System/Library/Fonts/Supplemental/Trebuchet MS Bold Italic.ttf',
+          ),
+        ]);
+      } else if (Platform.isAndroid) {
+        candidateSets.addAll(const [
+          (
+            '/system/fonts/Roboto-Regular.ttf',
+            '/system/fonts/Roboto-Italic.ttf',
+            '/system/fonts/Roboto-Bold.ttf',
+            '/system/fonts/Roboto-BoldItalic.ttf',
           ),
         ]);
       } else if (Platform.isLinux) {
@@ -576,6 +636,22 @@ class CladogramPdfRenderer {
       }
     }
 
+    if (bundledFonts != null) {
+      final loaded = _tryLoadTtfBytesSet(
+        doc,
+        regBytes: bundledFonts.regular,
+        italBytes: bundledFonts.italic,
+        boldBytes: bundledFonts.bold,
+        biBytes: bundledFonts.boldItalic,
+        needsItalic: needsItalic,
+        needsBold: needsBold,
+        needsBoldItalic: needsBoldItalic,
+      );
+      if (loaded != null) {
+        return loaded;
+      }
+    }
+
     return _PdfFontSet(
       regular: PdfFont.helvetica(doc),
       italic: PdfFont.helveticaOblique(doc),
@@ -597,43 +673,57 @@ class CladogramPdfRenderer {
     return bytes;
   }
 
-  static _PdfFontSet? _tryLoadTtfSet(
+  static bool _bytesIdentical(Uint8List a, Uint8List b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static _PdfFontSet? _tryLoadTtfBytesSet(
     PdfDocument doc, {
-    required String regularPath,
-    required String italicPath,
-    required String boldPath,
-    required String boldItalicPath,
+    required Uint8List regBytes,
+    required Uint8List? italBytes,
+    required Uint8List? boldBytes,
+    required Uint8List? biBytes,
     required bool needsItalic,
     required bool needsBold,
     required bool needsBoldItalic,
   }) {
     try {
-      final regBytes = _readCachedFontBytes(regularPath);
-      if (regBytes == null) return null;
+      if (hasOpenTypeFvarTable(regBytes)) return null;
+      if (needsItalic) {
+        if (italBytes == null ||
+            hasOpenTypeFvarTable(italBytes) ||
+            _bytesIdentical(regBytes, italBytes)) {
+          return null;
+        }
+      }
+      if (needsBold) {
+        if (boldBytes == null ||
+            hasOpenTypeFvarTable(boldBytes) ||
+            _bytesIdentical(regBytes, boldBytes)) {
+          return null;
+        }
+      }
+      if (needsBoldItalic) {
+        if (biBytes == null ||
+            hasOpenTypeFvarTable(biBytes) ||
+            _bytesIdentical(regBytes, biBytes)) {
+          return null;
+        }
+      }
 
       PdfTtfFont fromBytes(Uint8List bytes) {
         return PdfTtfFont(doc, ByteData.sublistView(bytes));
       }
 
       final regular = fromBytes(regBytes);
-      PdfFont italic = regular;
-      if (needsItalic) {
-        final italBytes = _readCachedFontBytes(italicPath);
-        if (italBytes == null) return null;
-        italic = fromBytes(italBytes);
-      }
-      PdfFont bold = regular;
-      if (needsBold) {
-        final boldBytes = _readCachedFontBytes(boldPath);
-        if (boldBytes == null) return null;
-        bold = fromBytes(boldBytes);
-      }
-      PdfFont boldItalic = bold;
-      if (needsBoldItalic) {
-        final biBytes = _readCachedFontBytes(boldItalicPath);
-        if (biBytes == null) return null;
-        boldItalic = fromBytes(biBytes);
-      }
+      final italic = needsItalic ? fromBytes(italBytes!) : regular;
+      final bold = needsBold ? fromBytes(boldBytes!) : regular;
+      final boldItalic = needsBoldItalic ? fromBytes(biBytes!) : bold;
 
       return _PdfFontSet(
         regular: regular,
@@ -645,6 +735,38 @@ class CladogramPdfRenderer {
     } catch (_) {
       return null;
     }
+  }
+
+  static _PdfFontSet? _tryLoadTtfSet(
+    PdfDocument doc, {
+    required String regularPath,
+    required String italicPath,
+    required String boldPath,
+    required String boldItalicPath,
+    required bool needsItalic,
+    required bool needsBold,
+    required bool needsBoldItalic,
+  }) {
+    final regBytes = _readCachedFontBytes(regularPath);
+    if (regBytes == null) return null;
+    final italBytes = needsItalic ? _readCachedFontBytes(italicPath) : null;
+    if (needsItalic && italBytes == null) return null;
+    final boldBytes = needsBold ? _readCachedFontBytes(boldPath) : null;
+    if (needsBold && boldBytes == null) return null;
+    final biBytes =
+        needsBoldItalic ? _readCachedFontBytes(boldItalicPath) : null;
+    if (needsBoldItalic && biBytes == null) return null;
+
+    return _tryLoadTtfBytesSet(
+      doc,
+      regBytes: regBytes,
+      italBytes: italBytes,
+      boldBytes: boldBytes,
+      biBytes: biBytes,
+      needsItalic: needsItalic,
+      needsBold: needsBold,
+      needsBoldItalic: needsBoldItalic,
+    );
   }
 }
 

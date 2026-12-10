@@ -9,6 +9,7 @@ import '../data/models.dart';
 import '../data/ncbi_sync_service.dart';
 import '../data/taxon_filter.dart';
 import '../data/taxonomy_database.dart';
+import '../scanner/ocr_models.dart';
 import '../services/android_platform_bridge.dart';
 import '../services/macos_platform_bridge.dart';
 import '../services/user_preferences_store.dart';
@@ -617,6 +618,46 @@ class TaxonomyController extends ChangeNotifier {
     if (!_isDisposed) {
       notifyListeners();
     }
+  }
+
+  Future<List<ScannedTaxonMatch>> resolveScannedCandidates(
+    List<ScanLookupQuery> queries, {
+    bool? hideNonSpecific,
+    bool? hideSubspecies,
+  }) async {
+    final repo = _repo;
+    if (queries.isEmpty || repo == null || _isDisposed) {
+      return const [];
+    }
+    final effectiveHideNonSpecific = hideNonSpecific ?? _hideNonSpecific;
+    final effectiveHideSubspecies = hideSubspecies ?? _hideSubspecies;
+
+    if (_searchWorker.isRunning) {
+      try {
+        final results = await _searchWorker.resolveScannedCandidates(
+          queries: queries,
+          hideNonSpecific: effectiveHideNonSpecific,
+          hideSubspecies: effectiveHideSubspecies,
+        );
+        if (_isDisposed) return const [];
+        return results;
+      } catch (_) {
+        if (_isDisposed) return const [];
+        final currentRepo = _repo;
+        if (currentRepo == null) return const [];
+        return currentRepo.resolveScannedCandidates(
+          queries,
+          hideNonSpecific: effectiveHideNonSpecific,
+          hideSubspecies: effectiveHideSubspecies,
+        );
+      }
+    }
+
+    return repo.resolveScannedCandidates(
+      queries,
+      hideNonSpecific: effectiveHideNonSpecific,
+      hideSubspecies: effectiveHideSubspecies,
+    );
   }
 
   void toggleExpanded(int taxId) {

@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../data/models.dart';
 import '../export/cladogram_export_worker.dart';
 import '../export/cladogram_models.dart';
-import '../services/windows_platform_bridge.dart';
+import '../export/cladogram_pdf_renderer.dart';
+import '../services/cladogram_export_platform.dart';
 import '../state/taxonomy_controller.dart';
 import 'cladogram_preview_painter.dart';
 
@@ -17,8 +20,20 @@ typedef SavePdfPathPicker = Future<String?> Function({
 
 typedef PdfFileOpener = Future<bool> Function(String path);
 
-/// Opens the Cladogram PDF Export dialog for [rootTaxon] and returns the
-/// [CladogramPdfExportResult] if a PDF was exported, or `null` if cancelled.
+typedef ExportFileSharer = Future<bool> Function({
+  required String sourcePath,
+  required String fileName,
+  required CladogramExportFormat format,
+  String? subject,
+});
+
+typedef ContentUriCopier = Future<bool> Function({
+  required String sourcePath,
+  required String targetUri,
+});
+
+/// Opens the Cladogram PDF / SVG Export dialog for [rootTaxon] and returns the
+/// [CladogramPdfExportResult] if a file was exported, or `null` if cancelled.
 Future<CladogramPdfExportResult?> showCladogramExportDialog({
   required BuildContext context,
   required TaxonomyController controller,
@@ -26,6 +41,8 @@ Future<CladogramPdfExportResult?> showCladogramExportDialog({
   SavePdfPathPicker? pickSavePath,
   SavePdfPathPicker? pickSaveSvgPath,
   PdfFileOpener? openFile,
+  ExportFileSharer? shareFile,
+  ContentUriCopier? copyToContentUri,
 }) {
   return showDialog<CladogramPdfExportResult>(
     context: context,
@@ -37,6 +54,8 @@ Future<CladogramPdfExportResult?> showCladogramExportDialog({
         pickSavePath: pickSavePath,
         pickSaveSvgPath: pickSaveSvgPath,
         openFile: openFile,
+        shareFile: shareFile,
+        copyToContentUri: copyToContentUri,
       );
     },
   );
@@ -50,6 +69,8 @@ class CladogramExportDialog extends StatefulWidget {
     this.pickSavePath,
     this.pickSaveSvgPath,
     this.openFile,
+    this.shareFile,
+    this.copyToContentUri,
   });
 
   final TaxonomyController controller;
@@ -57,14 +78,48 @@ class CladogramExportDialog extends StatefulWidget {
   final SavePdfPathPicker? pickSavePath;
   final SavePdfPathPicker? pickSaveSvgPath;
   final PdfFileOpener? openFile;
+  final ExportFileSharer? shareFile;
+  final ContentUriCopier? copyToContentUri;
 
   @override
   State<CladogramExportDialog> createState() => _CladogramExportDialogState();
 }
 
 class _CladogramExportDialogState extends State<CladogramExportDialog> {
+  static CladogramFontBundle? _cachedFontBundle;
+
+  static Future<CladogramFontBundle?> _ensureBundledFonts() {
+    final cached = _cachedFontBundle;
+    if (cached != null) {
+      return Future<CladogramFontBundle?>.value(cached);
+    }
+    return _loadBundledFonts();
+  }
+
+  static Future<CladogramFontBundle?> _loadBundledFonts() async {
+    try {
+      final loaded = await Future.wait([
+        rootBundle.load('assets/fonts/Roboto-Regular.ttf'),
+        rootBundle.load('assets/fonts/Roboto-Italic.ttf'),
+        rootBundle.load('assets/fonts/Roboto-Bold.ttf'),
+        rootBundle.load('assets/fonts/Roboto-BoldItalic.ttf'),
+      ]);
+      final bundle = CladogramFontBundle(
+        regular: loaded[0].buffer.asUint8List(),
+        italic: loaded[1].buffer.asUint8List(),
+        bold: loaded[2].buffer.asUint8List(),
+        boldItalic: loaded[3].buffer.asUint8List(),
+      );
+      _cachedFontBundle = bundle;
+      return bundle;
+    } catch (_) {
+      return null;
+    }
+  }
+
   late final int _rootRankOrder;
-  late final CladogramExportWorker _worker;
+  CladogramExportWorker? _worker;
+  Future<CladogramExportWorker>? _workerFuture;
   late CladogramExportConfig _config;
 
   final TransformationController _previewTransformController =
@@ -79,6 +134,10 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
   bool _isExporting = false;
   bool _livePreviewEnabled = true;
   bool _openAfterExport = true;
+  bool _disposed = false;
+  bool _keepAwakeHeld = false;
+  int _mobileSectionIndex = 0;
+  bool _mobilePreviewExpanded = false;
   String? _errorMessage;
 
   bool get _isBusy => _isExporting || _isPickingPath;
@@ -105,25 +164,62 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
       targetRank: defaultRank,
       hideNonSpecific: widget.controller.hideNonSpecific,
       hideSubspecies: hideSubspecies,
+      maxTips: CladogramExportPlatform.isAndroid ? 1000 : 3000,
       databaseDateLabel: dbDateLabel,
     );
 
-    final dbPath = widget.controller.status?.dbPath ?? '';
-    _worker = CladogramExportWorker(
-      dbPath: dbPath,
-      inMemoryRepository: dbPath.isEmpty ? widget.controller.repository : null,
-    );
+    unawaited(_ensureBundledFonts());
 
     if (_availableTargetRanks.isNotEmpty) {
       _schedulePreview(immediate: true);
     }
   }
 
+  Future<CladogramExportWorker> _getOrCreateWorker() {
+    final existing = _worker;
+    if (existing != null) return Future<CladogramExportWorker>.value(existing);
+    return _workerFuture ??= () async {
+      final fonts = await _ensureBundledFonts();
+      final dbPath = widget.controller.status?.dbPath ?? '';
+      final worker = CladogramExportWorker(
+        dbPath: dbPath,
+        inMemoryRepository: dbPath.isEmpty ? widget.controller.repository : null,
+        bundledFonts: fonts,
+      );
+      if (_disposed) {
+        unawaited(worker.close());
+      } else {
+        _worker = worker;
+      }
+      return worker;
+    }();
+  }
+
+  void _setKeepAwake(bool enabled) {
+    if (enabled) {
+      if (_keepAwakeHeld) return;
+      _keepAwakeHeld = true;
+      unawaited(CladogramExportPlatform.setKeepAwake(true));
+    } else {
+      if (!_keepAwakeHeld) return;
+      _keepAwakeHeld = false;
+      if (!widget.controller.isSyncing) {
+        unawaited(CladogramExportPlatform.setKeepAwake(false));
+      }
+    }
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     _debounceTimer?.cancel();
     _previewTransformController.dispose();
-    unawaited(_worker.close());
+    CladogramPreviewPainter.clearCache();
+    final worker = _worker;
+    if (worker != null) {
+      unawaited(worker.close());
+    }
+    _setKeepAwake(false);
     super.dispose();
   }
 
@@ -233,7 +329,9 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
       _errorMessage = null;
     });
     try {
-      final scene = await _worker.computePreview(_config);
+      final worker = await _getOrCreateWorker();
+      if (_disposed || !mounted) return;
+      final scene = await worker.computePreview(_config);
       if (!mounted || seq != _previewSeq) return;
       if (scene == null) {
         setState(() {
@@ -294,13 +392,33 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
     return '${prefix}_to_${safeRank}_$layoutTag.$ext';
   }
 
+  String _buildStagingPath(String ext) {
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    return '${Directory.systemTemp.path}${Platform.pathSeparator}'
+        'phylosurf_stage_$ts.$ext';
+  }
+
+  void _tryDeleteFile(String path) {
+    try {
+      final file = File(path);
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+    } catch (_) {}
+  }
+
   Future<void> _handleSave(CladogramExportFormat format) async {
     if (_isBusy) return;
 
     final isSvg = format == CladogramExportFormat.svg;
-    final picker = isSvg
-        ? (widget.pickSaveSvgPath ?? WindowsPlatformBridge.pickSaveSvgPath)
-        : (widget.pickSavePath ?? WindowsPlatformBridge.pickSavePdfPath);
+    final customPicker = isSvg ? widget.pickSaveSvgPath : widget.pickSavePath;
+    final picker = customPicker ??
+        ({required String suggestedName, required String title}) =>
+            CladogramExportPlatform.pickSaveTarget(
+              format: format,
+              suggestedName: suggestedName,
+              title: title,
+            );
 
     setState(() => _isPickingPath = true);
     String? chosenPath;
@@ -318,30 +436,70 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
       return;
     }
 
-    final ext = isSvg ? '.svg' : '.pdf';
-    final normalizedPath = chosenPath.toLowerCase().endsWith(ext)
-        ? chosenPath
-        : '$chosenPath$ext';
+    final trimmedPath = chosenPath.trim();
+    final isContentUri = trimmedPath.startsWith('content://');
+    final ext = isSvg ? 'svg' : 'pdf';
+    final normalizedPath = isContentUri
+        ? trimmedPath
+        : (trimmedPath.toLowerCase().endsWith('.$ext')
+            ? trimmedPath
+            : '$trimmedPath.$ext');
 
     setState(() {
       _isExporting = true;
       _errorMessage = null;
     });
+    _setKeepAwake(true);
 
+    String? stagingPath;
     try {
-      final result = await _worker.exportToPdf(
+      final worker = await _getOrCreateWorker();
+      if (_disposed || !mounted) return;
+
+      final exportOutputPath = isContentUri
+          ? (stagingPath = _buildStagingPath(ext))
+          : normalizedPath;
+
+      final workerResult = await worker.exportToPdf(
         config: _config,
-        outputPath: normalizedPath,
+        outputPath: exportOutputPath,
         format: format,
       );
       if (!mounted) return;
 
-      if (_openAfterExport) {
-        final opener = widget.openFile ?? WindowsPlatformBridge.openFile;
-        unawaited(opener(result.outputPath));
+      late final CladogramPdfExportResult finalResult;
+      if (isContentUri) {
+        final copier = widget.copyToContentUri ??
+            CladogramExportPlatform.copyFileToContentUri;
+        final copied = await copier(
+          sourcePath: exportOutputPath,
+          targetUri: trimmedPath,
+        );
+        if (!copied) {
+          throw StateError('Could not write file to selected destination.');
+        }
+        finalResult = CladogramPdfExportResult(
+          outputPath: trimmedPath,
+          byteCount: workerResult.byteCount,
+          stats: workerResult.stats,
+          format: workerResult.format,
+        );
+      } else {
+        finalResult = workerResult;
       }
 
-      Navigator.of(context).pop(result);
+      if (!mounted) return;
+
+      if (_openAfterExport) {
+        final opener = widget.openFile ??
+            (String path) => CladogramExportPlatform.openExportedFile(
+                  path,
+                  format: format,
+                );
+        unawaited(opener(finalResult.outputPath));
+      }
+
+      Navigator.of(context).pop(finalResult);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -349,6 +507,73 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
         _errorMessage =
             'Failed to save ${isSvg ? 'SVG' : 'PDF'}: ${_cleanError(e)}';
       });
+    } finally {
+      _setKeepAwake(false);
+      if (stagingPath != null) {
+        _tryDeleteFile(stagingPath);
+      }
+    }
+  }
+
+  Future<void> _handleShare(CladogramExportFormat format) async {
+    if (_isBusy) return;
+
+    final isSvg = format == CladogramExportFormat.svg;
+    final ext = isSvg ? 'svg' : 'pdf';
+    final suggestedName = _buildSuggestedFilename(format);
+    final stagingPath = _buildStagingPath(ext);
+
+    setState(() {
+      _isExporting = true;
+      _errorMessage = null;
+    });
+    _setKeepAwake(true);
+
+    var deleteStagingOnExit = true;
+    try {
+      final worker = await _getOrCreateWorker();
+      if (_disposed || !mounted) return;
+
+      await worker.exportToPdf(
+        config: _config,
+        outputPath: stagingPath,
+        format: format,
+      );
+      if (!mounted) return;
+
+      final sharer =
+          widget.shareFile ?? CladogramExportPlatform.shareExportedFile;
+      final shared = await sharer(
+        sourcePath: stagingPath,
+        fileName: suggestedName,
+        format: format,
+        subject: '${widget.rootTaxon.scientificName} cladogram',
+      );
+      if (!mounted) return;
+
+      if (!shared) {
+        setState(() {
+          _isExporting = false;
+          _errorMessage = 'Could not share ${isSvg ? 'SVG' : 'PDF'} file.';
+        });
+      } else {
+        deleteStagingOnExit = false;
+        setState(() {
+          _isExporting = false;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isExporting = false;
+        _errorMessage =
+            'Failed to share ${isSvg ? 'SVG' : 'PDF'}: ${_cleanError(e)}';
+      });
+    } finally {
+      _setKeepAwake(false);
+      if (deleteStagingOnExit) {
+        _tryDeleteFile(stagingPath);
+      }
     }
   }
 
@@ -356,9 +581,70 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final size = MediaQuery.sizeOf(context);
+    final availableRanks = _availableTargetRanks;
+    final isCompactDialog = size.width < 760 || size.height < 480;
+
+    if (isCompactDialog) {
+      final isShortLandscape = size.height < 560;
+      return PopScope(
+        canPop: !_isBusy,
+        child: Dialog.fullscreen(
+          child: SafeArea(
+            child: Column(
+              children: [
+                _buildCompactHeader(
+                  theme,
+                  isShortLandscape: isShortLandscape,
+                ),
+                const Divider(height: 1),
+                if (isShortLandscape)
+                  Expanded(
+                    child: _mobileSectionIndex == 0
+                        ? _buildPreviewPane(
+                            theme,
+                            availableRanks,
+                            isCompact: true,
+                            isShortLandscape: true,
+                          )
+                        : _buildControlsPane(
+                            theme,
+                            availableRanks,
+                            isCompact: true,
+                          ),
+                  )
+                else ...[
+                  Expanded(
+                    flex: _mobilePreviewExpanded ? 1 : 4,
+                    child: _buildPreviewPane(
+                      theme,
+                      availableRanks,
+                      isCompact: true,
+                      isShortLandscape: false,
+                    ),
+                  ),
+                  if (!_mobilePreviewExpanded) ...[
+                    const Divider(height: 1),
+                    Expanded(
+                      flex: 5,
+                      child: _buildControlsPane(
+                        theme,
+                        availableRanks,
+                        isCompact: true,
+                      ),
+                    ),
+                  ],
+                ],
+                const Divider(height: 1),
+                _buildCompactFooter(theme, availableRanks.isNotEmpty),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final dialogWidth = math.min(size.width * 0.92, 1180.0);
     final dialogHeight = math.min(size.height * 0.90, 780.0);
-    final availableRanks = _availableTargetRanks;
 
     return PopScope(
       canPop: !_isBusy,
@@ -377,11 +663,20 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
                   children: [
                     SizedBox(
                       width: 348,
-                      child: _buildControlsPane(theme, availableRanks),
+                      child: _buildControlsPane(
+                        theme,
+                        availableRanks,
+                        isCompact: false,
+                      ),
                     ),
                     const VerticalDivider(width: 1),
                     Expanded(
-                      child: _buildPreviewPane(theme, availableRanks),
+                      child: _buildPreviewPane(
+                        theme,
+                        availableRanks,
+                        isCompact: false,
+                        isShortLandscape: false,
+                      ),
                     ),
                   ],
                 ),
@@ -391,6 +686,70 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildCompactHeader(
+    ThemeData theme, {
+    required bool isShortLandscape,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 6, 12, 6),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Close',
+            onPressed:
+                _isBusy ? null : () => Navigator.of(context).pop(null),
+            icon: const Icon(Icons.close),
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Export Vector Cladogram',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  'Root: ${widget.rootTaxon.scientificName} '
+                  '(${formatRankDisplayName(widget.rootTaxon.rank)})',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          if (isShortLandscape) ...[
+            const SizedBox(width: 8),
+            SegmentedButton<int>(
+              key: const ValueKey('export_mobile_section_segmented'),
+              showSelectedIcon: false,
+              style: const ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                padding: WidgetStatePropertyAll(
+                  EdgeInsets.symmetric(horizontal: 10),
+                ),
+              ),
+              segments: const [
+                ButtonSegment(value: 0, label: Text('Preview')),
+                ButtonSegment(value: 1, label: Text('Options')),
+              ],
+              selected: {_mobileSectionIndex},
+              onSelectionChanged: (sel) =>
+                  setState(() => _mobileSectionIndex = sel.first),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -441,12 +800,30 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
     );
   }
 
-  Widget _buildControlsPane(ThemeData theme, List<String> availableRanks) {
+  Widget _buildControlsPane(
+    ThemeData theme,
+    List<String> availableRanks, {
+    required bool isCompact,
+  }) {
     final isFixedPage = _config.pagePreset != CladogramPagePreset.autoFit;
     final isCircular = _config.layoutType == CladogramLayoutType.circular;
+    final isAndroid = CladogramExportPlatform.isAndroid;
+    final compactSegmentStyle = isCompact
+        ? const ButtonStyle(
+            visualDensity: VisualDensity.compact,
+            padding: WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 6),
+            ),
+          )
+        : null;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        isCompact ? 10 : 14,
+        16,
+        isCompact ? 16 : 20,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -534,16 +911,26 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
             width: double.infinity,
             child: SegmentedButton<CladogramLayoutType>(
               key: const ValueKey('export_layout_type_segmented'),
+              showSelectedIcon: !isCompact,
+              style: compactSegmentStyle,
               segments: const [
                 ButtonSegment(
                   value: CladogramLayoutType.conventional,
                   icon: Icon(Icons.account_tree_outlined, size: 16),
-                  label: Text('Conventional'),
+                  label: Text(
+                    'Conventional',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 ButtonSegment(
                   value: CladogramLayoutType.circular,
                   icon: Icon(Icons.track_changes_outlined, size: 16),
-                  label: Text('Circular'),
+                  label: Text(
+                    'Circular',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
               selected: {_config.layoutType},
@@ -560,18 +947,32 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
             width: double.infinity,
             child: SegmentedButton<CladogramBranchStyle>(
               key: const ValueKey('export_branch_style_segmented'),
+              showSelectedIcon: !isCompact,
+              style: compactSegmentStyle,
               segments: const [
                 ButtonSegment(
                   value: CladogramBranchStyle.orthogonal,
-                  label: Text('Orthogonal'),
+                  label: Text(
+                    'Orthogonal',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 ButtonSegment(
                   value: CladogramBranchStyle.curved,
-                  label: Text('Curved'),
+                  label: Text(
+                    'Curved',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 ButtonSegment(
                   value: CladogramBranchStyle.slanted,
-                  label: Text('Slanted'),
+                  label: Text(
+                    'Slanted',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
               selected: {_config.branchStyle},
@@ -664,16 +1065,26 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
               width: double.infinity,
               child: SegmentedButton<CladogramPageOrientation>(
                 key: const ValueKey('export_orientation_segmented'),
+                showSelectedIcon: !isCompact,
+                style: compactSegmentStyle,
                 segments: const [
                   ButtonSegment(
                     value: CladogramPageOrientation.portrait,
                     icon: Icon(Icons.crop_portrait, size: 16),
-                    label: Text('Portrait'),
+                    label: Text(
+                      'Portrait',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                   ButtonSegment(
                     value: CladogramPageOrientation.landscape,
                     icon: Icon(Icons.crop_landscape, size: 16),
-                    label: Text('Landscape'),
+                    label: Text(
+                      'Landscape',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ],
                 selected: {_config.orientation},
@@ -690,18 +1101,32 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
             width: double.infinity,
             child: SegmentedButton<CladogramDensity>(
               key: const ValueKey('export_density_segmented'),
+              showSelectedIcon: !isCompact,
+              style: compactSegmentStyle,
               segments: const [
                 ButtonSegment(
                   value: CladogramDensity.compact,
-                  label: Text('Compact'),
+                  label: Text(
+                    'Compact',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 ButtonSegment(
                   value: CladogramDensity.balanced,
-                  label: Text('Balanced'),
+                  label: Text(
+                    'Balanced',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 ButtonSegment(
                   value: CladogramDensity.spacious,
-                  label: Text('Spacious'),
+                  label: Text(
+                    'Spacious',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
               selected: {_config.density},
@@ -811,6 +1236,8 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
             width: double.infinity,
             child: SegmentedButton<InternalLabelMode>(
               key: const ValueKey('export_internal_labels_segmented'),
+              showSelectedIcon: !isCompact,
+              style: compactSegmentStyle,
               segments: const [
                 ButtonSegment(
                   value: InternalLabelMode.none,
@@ -891,12 +1318,21 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
               border: OutlineInputBorder(),
               isDense: true,
             ),
-            items: const [
-              DropdownMenuItem(value: 1000, child: Text('1,000 tips')),
-              DropdownMenuItem(value: 3000, child: Text('3,000 tips (default)')),
-              DropdownMenuItem(value: 5000, child: Text('5,000 tips')),
-              DropdownMenuItem(value: 10000, child: Text('10,000 tips')),
-              DropdownMenuItem(value: 15000, child: Text('15,000 tips (max)')),
+            items: [
+              DropdownMenuItem(
+                value: 1000,
+                child: Text(isAndroid ? '1,000 tips (default)' : '1,000 tips'),
+              ),
+              DropdownMenuItem(
+                value: 3000,
+                child: Text(isAndroid ? '3,000 tips' : '3,000 tips (default)'),
+              ),
+              const DropdownMenuItem(value: 5000, child: Text('5,000 tips')),
+              const DropdownMenuItem(value: 10000, child: Text('10,000 tips')),
+              const DropdownMenuItem(
+                value: 15000,
+                child: Text('15,000 tips (max)'),
+              ),
             ],
             onChanged: _isBusy
                 ? null
@@ -906,128 +1342,213 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
                     }
                   },
           ),
+          if (isCompact) ...[
+            const SizedBox(height: 8),
+            _compactSwitch(
+              key: const ValueKey('export_open_after_switch'),
+              label: 'Open file after saving',
+              value: _openAfterExport,
+              onChanged: (v) => setState(() => _openAfterExport = v),
+            ),
+          ],
         ],
       ),
     );
   }
 
-  Widget _buildPreviewPane(ThemeData theme, List<String> availableRanks) {
+  Widget _buildPreviewPane(
+    ThemeData theme,
+    List<String> availableRanks, {
+    required bool isCompact,
+    required bool isShortLandscape,
+  }) {
     final stats = _scene?.stats;
     final deskColor = theme.brightness == Brightness.dark
         ? const Color(0xFF1E293B)
         : const Color(0xFFE2E8F0);
 
+    final statsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (stats != null)
+          Text(
+            '${stats.tipCount} tips · ${stats.totalNodes} nodes · '
+            '${stats.widthMm.round()} × ${stats.heightMm.round()} mm · '
+            '${stats.effectiveFontSizePt.toStringAsFixed(1)} pt',
+            key: const ValueKey('export_preview_stats_text'),
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          Text(
+            'Vector preview',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        if (stats != null && stats.truncatedByCap)
+          _warningPill(
+            theme,
+            'Capped at ${_config.maxTips} tips',
+          ),
+        if (stats != null && stats.isCrowded)
+          _warningPill(
+            theme,
+            'Tight labels — try Auto-fit or larger page',
+          ),
+        if (stats != null && stats.skippedRankLeafCount > 0)
+          _warningPill(
+            theme,
+            '${stats.skippedRankLeafCount} ended above target',
+          ),
+        if (stats != null && stats.tipCount <= 1)
+          _warningPill(
+            theme,
+            'No child taxa found at target rank',
+          ),
+      ],
+    );
+
+    final livePreviewToggle = Tooltip(
+      message: 'Toggle live preview rendering',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            'Preview',
+            style: theme.textTheme.labelSmall,
+          ),
+          if (isCompact)
+            const SizedBox(width: 4),
+          if (isCompact)
+            SizedBox(
+              width: 44,
+              height: 28,
+              child: FittedBox(
+                fit: BoxFit.contain,
+                child: Switch(
+                  key: const ValueKey('export_live_preview_switch'),
+                  value: _livePreviewEnabled,
+                  onChanged: _isBusy
+                      ? null
+                      : (enabled) {
+                          setState(() {
+                            _livePreviewEnabled = enabled;
+                          });
+                          if (enabled) {
+                            _schedulePreview(immediate: true);
+                          }
+                        },
+                ),
+              ),
+            )
+          else
+            Transform.scale(
+              scale: 0.78,
+              child: Switch(
+                key: const ValueKey('export_live_preview_switch'),
+                value: _livePreviewEnabled,
+                onChanged: _isBusy
+                    ? null
+                    : (enabled) {
+                        setState(() {
+                          _livePreviewEnabled = enabled;
+                        });
+                        if (enabled) {
+                          _schedulePreview(immediate: true);
+                        }
+                      },
+              ),
+            ),
+        ],
+      ),
+    );
+
+    final zoomControls = <Widget>[
+      IconButton(
+        tooltip: 'Zoom out',
+        visualDensity: VisualDensity.compact,
+        onPressed: _scene == null ? null : () => _adjustZoom(0.75),
+        icon: const Icon(Icons.zoom_out, size: 18),
+      ),
+      ValueListenableBuilder<Matrix4>(
+        valueListenable: _previewTransformController,
+        builder: (context, matrix, _) {
+          final pct = (matrix.getMaxScaleOnAxis() * 100).round();
+          return TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              minimumSize: Size(isCompact ? 36 : 44, 28),
+            ),
+            onPressed: _scene == null ? null : _resetZoom,
+            child: Text('$pct%'),
+          );
+        },
+      ),
+      IconButton(
+        tooltip: 'Zoom in',
+        visualDensity: VisualDensity.compact,
+        onPressed: _scene == null ? null : () => _adjustZoom(1.35),
+        icon: const Icon(Icons.zoom_in, size: 18),
+      ),
+    ];
+
     return Column(
       children: [
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          padding: isCompact
+              ? const EdgeInsets.fromLTRB(10, 4, 4, 2)
+              : const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           color: theme.colorScheme.surfaceContainerLow,
-          child: Row(
-            children: [
-              Expanded(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    if (stats != null)
-                      Text(
-                        '${stats.tipCount} tips · ${stats.totalNodes} nodes · '
-                        '${stats.widthMm.round()} × ${stats.heightMm.round()} mm · '
-                        '${stats.effectiveFontSizePt.toStringAsFixed(1)} pt',
-                        key: const ValueKey('export_preview_stats_text'),
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      )
-                    else
-                      Text(
-                        'Vector preview',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    if (stats != null && stats.truncatedByCap)
-                      _warningPill(
-                        theme,
-                        'Capped at ${_config.maxTips} tips',
-                      ),
-                    if (stats != null && stats.isCrowded)
-                      _warningPill(
-                        theme,
-                        'Tight labels — try Auto-fit or larger page',
-                      ),
-                    if (stats != null && stats.skippedRankLeafCount > 0)
-                      _warningPill(
-                        theme,
-                        '${stats.skippedRankLeafCount} ended above target',
-                      ),
-                    if (stats != null && stats.tipCount <= 1)
-                      _warningPill(
-                        theme,
-                        'No child taxa found at target rank',
-                      ),
-                  ],
-                ),
-              ),
-              Tooltip(
-                message: 'Toggle live preview rendering',
-                child: Row(
+          child: isCompact
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      'Preview',
-                      style: theme.textTheme.labelSmall,
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6, top: 2),
+                      child: statsWrap,
                     ),
-                    Transform.scale(
-                      scale: 0.78,
-                      child: Switch(
-                        key: const ValueKey('export_live_preview_switch'),
-                        value: _livePreviewEnabled,
-                        onChanged: _isBusy
-                            ? null
-                            : (enabled) {
-                                setState(() {
-                                  _livePreviewEnabled = enabled;
-                                });
-                                if (enabled) {
-                                  _schedulePreview(immediate: true);
-                                }
-                              },
-                      ),
+                    Row(
+                      children: [
+                        livePreviewToggle,
+                        const Spacer(),
+                        ...zoomControls,
+                        if (!isShortLandscape)
+                          IconButton(
+                            key: const ValueKey(
+                              'export_mobile_expand_preview_button',
+                            ),
+                            tooltip: _mobilePreviewExpanded
+                                ? 'Show options'
+                                : 'Expand preview',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => setState(
+                              () => _mobilePreviewExpanded =
+                                  !_mobilePreviewExpanded,
+                            ),
+                            icon: Icon(
+                              _mobilePreviewExpanded
+                                  ? Icons.fullscreen_exit
+                                  : Icons.fullscreen,
+                              size: 18,
+                            ),
+                          ),
+                      ],
                     ),
                   ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: statsWrap),
+                    livePreviewToggle,
+                    ...zoomControls,
+                  ],
                 ),
-              ),
-              IconButton(
-                tooltip: 'Zoom out',
-                visualDensity: VisualDensity.compact,
-                onPressed: _scene == null ? null : () => _adjustZoom(0.75),
-                icon: const Icon(Icons.zoom_out, size: 18),
-              ),
-              ValueListenableBuilder<Matrix4>(
-                valueListenable: _previewTransformController,
-                builder: (context, matrix, _) {
-                  final pct = (matrix.getMaxScaleOnAxis() * 100).round();
-                  return TextButton(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      minimumSize: const Size(44, 28),
-                    ),
-                    onPressed: _scene == null ? null : _resetZoom,
-                    child: Text('$pct%'),
-                  );
-                },
-              ),
-              IconButton(
-                tooltip: 'Zoom in',
-                visualDensity: VisualDensity.compact,
-                onPressed: _scene == null ? null : () => _adjustZoom(1.35),
-                icon: const Icon(Icons.zoom_in, size: 18),
-              ),
-            ],
-          ),
         ),
         const Divider(height: 1),
         Expanded(
@@ -1105,11 +1626,11 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
                     builder: (context, constraints) {
                       _lastViewportSize = constraints.biggest;
                       final scene = _scene!;
-                      final pad = 20.0;
+                      final pad = isCompact ? 10.0 : 20.0;
                       final availW =
-                          math.max(100.0, constraints.maxWidth - pad * 2);
+                          math.max(40.0, constraints.maxWidth - pad * 2);
                       final availH =
-                          math.max(100.0, constraints.maxHeight - pad * 2);
+                          math.max(40.0, constraints.maxHeight - pad * 2);
                       final aspect = scene.widthPt / scene.heightPt;
 
                       double sheetW;
@@ -1290,6 +1811,117 @@ class _CladogramExportDialogState extends State<CladogramExportDialog> {
                 : () => _handleSave(CladogramExportFormat.pdf),
             icon: const Icon(Icons.download_outlined, size: 18),
             label: Text(_isExporting ? 'Exporting…' : 'Save PDF…'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactFooter(ThemeData theme, bool canExport) {
+    final canShare =
+        widget.shareFile != null || CladogramExportPlatform.supportsShareFile;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_errorMessage != null) ...[
+            Text(
+              _errorMessage!,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 6),
+          ] else if (_isExporting) ...[
+            Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Rendering vector output in background…',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+          ],
+          Row(
+            children: [
+              if (canShare) ...[
+                PopupMenuButton<CladogramExportFormat>(
+                  key: const ValueKey('export_mobile_share_button'),
+                  tooltip: 'Share cladogram',
+                  enabled: !_isBusy && canExport,
+                  onSelected: _handleShare,
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                      value: CladogramExportFormat.pdf,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.picture_as_pdf_outlined),
+                        title: Text('Share PDF'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: CladogramExportFormat.svg,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.code_outlined),
+                        title: Text('Share SVG'),
+                      ),
+                    ),
+                  ],
+                  icon: const Icon(Icons.share_outlined),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const ValueKey('export_save_svg_button'),
+                  onPressed: (_isBusy || !canExport)
+                      ? null
+                      : () => _handleSave(CladogramExportFormat.svg),
+                  icon: const Icon(Icons.code_outlined, size: 17),
+                  label: const Text(
+                    'Save SVG',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.icon(
+                  key: const ValueKey('export_save_pdf_button'),
+                  onPressed: (_isBusy || !canExport)
+                      ? null
+                      : () => _handleSave(CladogramExportFormat.pdf),
+                  icon: const Icon(Icons.download_outlined, size: 18),
+                  label: Text(
+                    _isExporting ? 'Exporting…' : 'Save PDF',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),

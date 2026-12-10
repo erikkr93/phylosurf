@@ -14,6 +14,8 @@ class MacosPlatformBridge {
   static bool get _isMacOS =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
+  static bool get isMacOS => _isMacOS;
+
   static Future<void> setWindowTitle(String title) async {
     if (!_isMacOS) return;
     try {
@@ -29,6 +31,58 @@ class MacosPlatformBridge {
     if (!_isMacOS || path.isEmpty) return false;
     try {
       final handled = await channel.invokeMethod<bool>('revealInFinder', {
+        'path': path,
+      });
+      return handled == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<String?> pickSavePdfPath({
+    required String suggestedName,
+    String title = 'Export Cladogram as PDF',
+  }) async {
+    if (!_isMacOS) return null;
+    try {
+      final path = await channel.invokeMethod<String>('savePdfFile', {
+        'suggestedName': suggestedName,
+        'title': title,
+      });
+      if (path == null || path.trim().isEmpty) return null;
+      return path;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<String?> pickSaveSvgPath({
+    required String suggestedName,
+    String title = 'Export Cladogram as SVG',
+  }) async {
+    if (!_isMacOS) return null;
+    try {
+      final path = await channel.invokeMethod<String>('saveSvgFile', {
+        'suggestedName': suggestedName,
+        'title': title,
+      });
+      if (path == null || path.trim().isEmpty) return null;
+      return path;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<bool> openFile(String path) async {
+    if (!_isMacOS || path.trim().isEmpty) return false;
+    try {
+      final handled = await channel.invokeMethod<bool>('openFile', {
         'path': path,
       });
       return handled == true;

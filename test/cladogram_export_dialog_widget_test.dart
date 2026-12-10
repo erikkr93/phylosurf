@@ -333,4 +333,206 @@ void main() {
       expect(svgButton.onPressed, isNull);
     },
   );
+
+  testWidgets(
+    'CladogramExportDialog Android portrait (360x780): zero overflow, 1,000 tips default, SAF content:// save, and Share PDF',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final repo = _createTestRepo();
+      final controller = TaxonomyController(repository: repo);
+      addTearDown(controller.dispose);
+      await controller.init();
+
+      final rootTaxon = repo.getNode(40674)!;
+      const contentUri =
+          'content://com.android.externalstorage.documents/document/primary%3ADownload%2Fmammalia.pdf';
+      String? copiedSourcePath;
+      String? copiedTargetUri;
+      int? copiedByteLength;
+      String? openedPath;
+      CladogramPdfExportResult? dialogResult;
+
+      String? sharedSourcePath;
+      String? sharedFileName;
+      CladogramExportFormat? sharedFormat;
+      String? sharedSubject;
+      int? sharedByteLength;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  dialogResult = await showCladogramExportDialog(
+                    context: context,
+                    controller: controller,
+                    rootTaxon: rootTaxon,
+                    pickSavePath: ({
+                      required String suggestedName,
+                      required String title,
+                    }) async {
+                      expect(suggestedName, endsWith('.pdf'));
+                      return contentUri;
+                    },
+                    copyToContentUri: ({
+                      required String sourcePath,
+                      required String targetUri,
+                    }) async {
+                      copiedSourcePath = sourcePath;
+                      copiedTargetUri = targetUri;
+                      final file = File(sourcePath);
+                      expect(file.existsSync(), isTrue);
+                      copiedByteLength = file.lengthSync();
+                      return true;
+                    },
+                    openFile: (path) async {
+                      openedPath = path;
+                      return true;
+                    },
+                    shareFile: ({
+                      required String sourcePath,
+                      required String fileName,
+                      required CladogramExportFormat format,
+                      String? subject,
+                    }) async {
+                      sharedSourcePath = sourcePath;
+                      sharedFileName = fileName;
+                      sharedFormat = format;
+                      sharedSubject = subject;
+                      final file = File(sourcePath);
+                      expect(file.existsSync(), isTrue);
+                      sharedByteLength = file.lengthSync();
+                      return true;
+                    },
+                  );
+                },
+                child: const Text('Open Export'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open Export'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      expect(find.text('Export Vector Cladogram'), findsOneWidget);
+      expect(find.byKey(const ValueKey('export_preview_canvas')), findsOneWidget);
+      expect(find.text('1,000 tips (default)'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('export_mobile_share_button')),
+        findsOneWidget,
+      );
+
+      // 1) Share PDF via overflow/share menu
+      await tester.tap(find.byKey(const ValueKey('export_mobile_share_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Share PDF'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(sharedFormat, CladogramExportFormat.pdf);
+      expect(sharedFileName, endsWith('.pdf'));
+      expect(sharedSubject, contains('Mammalia'));
+      expect(sharedByteLength, greaterThan(500));
+      if (sharedSourcePath != null && File(sharedSourcePath!).existsSync()) {
+        File(sharedSourcePath!).deleteSync();
+      }
+
+      // 2) Save PDF to SAF content:// URI via staging copy
+      await tester.tap(find.byKey(const ValueKey('export_save_pdf_button')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(copiedTargetUri, contentUri);
+      expect(copiedByteLength, greaterThan(500));
+      // Staging file should be cleaned up after SAF copy finishes.
+      expect(File(copiedSourcePath!).existsSync(), isFalse);
+      expect(openedPath, contentUri);
+      expect(dialogResult, isNotNull);
+      expect(dialogResult!.outputPath, contentUri);
+      expect(dialogResult!.byteCount, greaterThan(500));
+    },
+  );
+
+  testWidgets(
+    'CladogramExportDialog Android landscape (780x360): switches cleanly between Preview and Options without overflow',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      tester.view.physicalSize = const Size(780, 360);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final repo = _createTestRepo();
+      final controller = TaxonomyController(repository: repo);
+      addTearDown(controller.dispose);
+      await controller.init();
+
+      final rootTaxon = repo.getNode(40674)!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () {
+                  showCladogramExportDialog(
+                    context: context,
+                    controller: controller,
+                    rootTaxon: rootTaxon,
+                  );
+                },
+                child: const Text('Open Export'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open Export'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      expect(
+        find.byKey(const ValueKey('export_mobile_section_segmented')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('export_preview_canvas')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('export_target_rank_dropdown')),
+        findsNothing,
+      );
+
+      // Switch to Options tab
+      await tester.tap(find.text('Options'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('export_target_rank_dropdown')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('export_preview_canvas')), findsNothing);
+
+      // Switch back to Preview tab
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('export_mobile_section_segmented')),
+          matching: find.text('Preview'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('export_preview_canvas')), findsOneWidget);
+    },
+  );
 }

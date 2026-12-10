@@ -9,7 +9,12 @@ An offline-first **NCBI Taxonomy** explorer built with Flutter for Windows, macO
 - **Neural Scientific-Name Pronunciation (TTS)**: One-click Anglicized text-to-speech on every taxon page powered by offline **KittenTTS Nano v0.8 fp32** (`sherpa_onnx`, 24 kHz 15M-param neural voice downloaded once on first use, ~61 MB) with a custom 2-pass Latin/Greek IPA phonemizer and automatic OS-native `flutter_tts` fallback.
 - **Smart Taxonomic Noise Filtering**: Toggle filters to hide provisional/non-specific entries (`sp.`, `Candidatus`, `unclassified`, `uncultured`, `metagenome`, `incertae sedis`) and infraspecific ranks (subspecies, strains, isolates, etc.).
 - **Research Integrations**: One-click **NCBI Taxonomy**, **Google Search**, and pre-formatted **Gemini** summary prompt handoff for any selected taxon or search result.
-- **Publication-Grade Vector Cladogram Export (Windows)**: Exports taxonomic subtrees up to 15,000 tips to true-vector PDF and SVG in conventional or circular polar layouts, with biological nomenclature italics, live frustum-culled preview, and typography scaling controls.
+- **Publication-Grade Vector Cladogram Export (Windows, macOS, and Android)**: Exports taxonomic subtrees up to 15,000 tips to true-vector PDF and SVG in conventional or circular polar layouts, with biological nomenclature italics, bundled Unicode Bold/Italic typography, live frustum-culled preview, and native Save/Share integration.
+- **Live Camera Latin-Name OCR Scanner (Android)**: Scans printed or handwritten Latin taxonomic names in real time using CameraX and on-device ML Kit text recognition, with freeze, torch, zoom, binomial filter, and instant SQLite resolution into the Inspector or tree.
+
+## What's New in v1.5.1
+- **Cladogram PDF & SVG Export on macOS and Android**: Brought the full vector cladogram export pipeline to macOS (native `NSSavePanel`, `File → Export Cladogram…` (`⌘E`), `Show in Finder`, and App Sandbox direct-write fallback) and Android (Storage Access Framework `ACTION_CREATE_DOCUMENT`, `FileProvider` Share & Open flows, and an adaptive fullscreen portrait/landscape export dialog with a 1,000-tip mobile default), backed by bundled static Apache-2.0 Roboto TTF fonts with OpenType `fvar` variable-font detection.
+- **Live Camera Latin-Name OCR Scanner (Android)**: Added on-device camera OCR scanning powered by CameraX and Google ML Kit text recognition, featuring tap-to-focus, pinch-to-zoom, torch/freeze toggles, binomial filtering, disambiguation overlays, and direct handoff to the Taxon Inspector and Cladogram Export sheets.
 
 ## What's New in v1.5.0
 - **True-Vector PDF & SVG Cladogram Export (Windows)**: Added a dedicated cladogram exporter supporting subtrees up to 15,000 tips with target-rank selection, Conventional and Circular (curved/orthogonal) polar routing, open root hub, inter-genus micro-gaps, polytypic sector highlights, dynamic SVG `viewBox`, and auto-scaled PDF `MediaBox` margins so long tip labels never clip.
@@ -92,7 +97,7 @@ flutter run
 1. Bump `version:` in `pubspec.yaml` and commit to `main`.
 2. Tag and push:
    ```bash
-   git tag v1.5.0
+   git tag v1.5.1
    git push origin main --tags
    ```
 3. The `.github/workflows/release.yml` workflow automatically builds Windows, macOS, and Android release artifacts and publishes them to GitHub Releases.

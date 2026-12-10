@@ -32,10 +32,12 @@ class CladogramExportWorker {
   CladogramExportWorker({
     this.dbPath = '',
     this.inMemoryRepository,
+    this.bundledFonts,
   });
 
   final String dbPath;
   final TaxonomyRepository? inMemoryRepository;
+  final CladogramFontBundle? bundledFonts;
 
   Isolate? _isolate;
   SendPort? _commandPort;
@@ -172,9 +174,25 @@ class CladogramExportWorker {
 
       Isolate spawned;
       try {
+        final fonts = bundledFonts;
         spawned = await Isolate.spawn<_ExportWorkerInit>(
           _exportWorkerMain,
-          _ExportWorkerInit(dbPath: dbPath, replyPort: responsePort.sendPort),
+          _ExportWorkerInit(
+            dbPath: dbPath,
+            replyPort: responsePort.sendPort,
+            regularFont: fonts != null
+                ? TransferableTypedData.fromList(<Uint8List>[fonts.regular])
+                : null,
+            italicFont: fonts != null
+                ? TransferableTypedData.fromList(<Uint8List>[fonts.italic])
+                : null,
+            boldFont: fonts != null
+                ? TransferableTypedData.fromList(<Uint8List>[fonts.bold])
+                : null,
+            boldItalicFont: fonts != null
+                ? TransferableTypedData.fromList(<Uint8List>[fonts.boldItalic])
+                : null,
+          ),
           onError: errorPort.sendPort,
           onExit: exitPort.sendPort,
         );
@@ -278,7 +296,10 @@ class CladogramExportWorker {
       );
       final bytes = format == CladogramExportFormat.svg
           ? CladogramSvgRenderer.renderToUtf8Bytes(scene)
-          : await CladogramPdfRenderer.renderToBytes(scene);
+          : await CladogramPdfRenderer.renderToBytes(
+              scene,
+              bundledFonts: bundledFonts,
+            );
       _writeBytesAtomicallySync(outputPath, bytes);
       return CladogramPdfExportResult(
         outputPath: outputPath,
@@ -406,13 +427,33 @@ class _ExportWorkerInit {
   const _ExportWorkerInit({
     required this.dbPath,
     required this.replyPort,
+    this.regularFont,
+    this.italicFont,
+    this.boldFont,
+    this.boldItalicFont,
   });
 
   final String dbPath;
   final SendPort replyPort;
+  final TransferableTypedData? regularFont;
+  final TransferableTypedData? italicFont;
+  final TransferableTypedData? boldFont;
+  final TransferableTypedData? boldItalicFont;
 }
 
 void _exportWorkerMain(_ExportWorkerInit init) {
+  final CladogramFontBundle? workerFonts = (init.regularFont != null &&
+          init.italicFont != null &&
+          init.boldFont != null &&
+          init.boldItalicFont != null)
+      ? CladogramFontBundle(
+          regular: init.regularFont!.materialize().asUint8List(),
+          italic: init.italicFont!.materialize().asUint8List(),
+          bold: init.boldFont!.materialize().asUint8List(),
+          boldItalic: init.boldItalicFont!.materialize().asUint8List(),
+        )
+      : null;
+
   TaxonomyRepository? repo;
   try {
     repo = TaxonomyRepository.openReadOnly(init.dbPath);
@@ -549,7 +590,10 @@ void _exportWorkerMain(_ExportWorkerInit init) {
           );
           final bytes = format == CladogramExportFormat.svg
               ? CladogramSvgRenderer.renderToUtf8Bytes(scene)
-              : await CladogramPdfRenderer.renderToBytes(scene);
+              : await CladogramPdfRenderer.renderToBytes(
+                  scene,
+                  bundledFonts: workerFonts,
+                );
           if (isClosed) {
             throw StateError('Export cancelled.');
           }
@@ -592,30 +636,41 @@ StateError _sharingViolationError(String outputPath) {
   );
 }
 
-Future<void> _writeBytesAtomically(String outputPath, Uint8List bytes) async {
+/// Writes [bytes] to [outputPath] atomically via a sibling temporary file when
+/// permitted, falling back to a direct write when directory creation or
+/// sibling temp files are blocked by an OS sandbox (e.g. macOS Powerbox).
+Future<void> writeCladogramBytesAtomically(
+  String outputPath,
+  Uint8List bytes, {
+  Future<void> Function(File tempFile)? beforeTempWriteForTest,
+}) async {
   final target = File(outputPath);
-  await target.parent.create(recursive: true);
+  try {
+    await target.parent.create(recursive: true);
+  } on FileSystemException catch (e) {
+    final code = e.osError?.errorCode;
+    if (code != 1 && code != 13) {
+      rethrow;
+    }
+  }
   final tempFile = File(
     '$outputPath.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
   );
   try {
+    if (beforeTempWriteForTest != null) {
+      await beforeTempWriteForTest(tempFile);
+    }
     await tempFile.writeAsBytes(bytes, flush: true);
+    await tempFile.rename(outputPath);
+  } on FileSystemException catch (e) {
+    if (e.osError?.errorCode == 32) {
+      throw _sharingViolationError(outputPath);
+    }
     try {
-      await tempFile.rename(outputPath);
-    } on FileSystemException catch (e) {
-      if (e.osError?.errorCode == 32) {
+      await target.writeAsBytes(bytes, flush: true);
+    } on FileSystemException catch (writeError) {
+      if (writeError.osError?.errorCode == 32) {
         throw _sharingViolationError(outputPath);
-      }
-      if (target.existsSync()) {
-        try {
-          await target.writeAsBytes(bytes, flush: true);
-          return;
-        } on FileSystemException catch (writeError) {
-          if (writeError.osError?.errorCode == 32) {
-            throw _sharingViolationError(outputPath);
-          }
-          rethrow;
-        }
       }
       rethrow;
     }
@@ -628,30 +683,34 @@ Future<void> _writeBytesAtomically(String outputPath, Uint8List bytes) async {
   }
 }
 
+Future<void> _writeBytesAtomically(String outputPath, Uint8List bytes) =>
+    writeCladogramBytesAtomically(outputPath, bytes);
+
 void _writeBytesAtomicallySync(String outputPath, Uint8List bytes) {
   final target = File(outputPath);
-  target.parent.createSync(recursive: true);
+  try {
+    target.parent.createSync(recursive: true);
+  } on FileSystemException catch (e) {
+    final code = e.osError?.errorCode;
+    if (code != 1 && code != 13) {
+      rethrow;
+    }
+  }
   final tempFile = File(
     '$outputPath.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
   );
   try {
     tempFile.writeAsBytesSync(bytes, flush: true);
+    tempFile.renameSync(outputPath);
+  } on FileSystemException catch (e) {
+    if (e.osError?.errorCode == 32) {
+      throw _sharingViolationError(outputPath);
+    }
     try {
-      tempFile.renameSync(outputPath);
-    } on FileSystemException catch (e) {
-      if (e.osError?.errorCode == 32) {
+      target.writeAsBytesSync(bytes, flush: true);
+    } on FileSystemException catch (writeError) {
+      if (writeError.osError?.errorCode == 32) {
         throw _sharingViolationError(outputPath);
-      }
-      if (target.existsSync()) {
-        try {
-          target.writeAsBytesSync(bytes, flush: true);
-          return;
-        } on FileSystemException catch (writeError) {
-          if (writeError.osError?.errorCode == 32) {
-            throw _sharingViolationError(outputPath);
-          }
-          rethrow;
-        }
       }
       rethrow;
     }

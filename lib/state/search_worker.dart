@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import '../data/models.dart';
 import '../data/taxonomy_database.dart';
+import '../scanner/ocr_models.dart';
 
 /// Persistent background isolate for non-blocking SQLite fuzzy search.
 class SearchWorker {
@@ -16,6 +17,7 @@ class SearchWorker {
   Future<void>? _inFlightStart;
   Future<void>? _inFlightClose;
   final Map<int, Completer<List<SearchResult>>> _pending = {};
+  final Map<int, Completer<List<ScannedTaxonMatch>>> _pendingScans = {};
   int _nextRequestId = 1;
   int _generation = 0;
   bool _isClosing = false;
@@ -91,6 +93,19 @@ class SearchWorker {
         }
         final id = message['id'] as int?;
         if (id == null) return;
+        if (type == 'scan_result' || type == 'scan_error') {
+          final scanCompleter = _pendingScans.remove(id);
+          if (scanCompleter == null || scanCompleter.isCompleted) return;
+          if (type == 'scan_result') {
+            final raw = (message['results'] as List).cast<List<Object?>>();
+            scanCompleter.complete(
+              raw.map(ScannedTaxonMatch.fromWire).toList(),
+            );
+          } else {
+            scanCompleter.completeError(StateError(message['error'] as String));
+          }
+          return;
+        }
         final completer = _pending.remove(id);
         if (completer == null || completer.isCompleted) return;
 
@@ -121,17 +136,11 @@ class SearchWorker {
       }
       if (gen == _generation) {
         _commandPort = null;
-        if (!_isClosing && _pending.isNotEmpty) {
+        if (!_isClosing && (_pending.isNotEmpty || _pendingScans.isNotEmpty)) {
           final desc = errData is List && errData.isNotEmpty
               ? '${errData.first}'
               : '$errData';
-          final pendingList = _pending.values.toList();
-          _pending.clear();
-          for (final c in pendingList) {
-            if (!c.isCompleted) {
-              c.completeError(StateError('Search worker crashed: $desc'));
-            }
-          }
+          _failAllPending(StateError('Search worker crashed: $desc'));
         }
       }
     });
@@ -154,14 +163,8 @@ class SearchWorker {
         if (identical(_readyCompleter, readyCompleter)) {
           _readyCompleter = null;
         }
-        if (!_isClosing && _pending.isNotEmpty) {
-          final pendingList = _pending.values.toList();
-          _pending.clear();
-          for (final c in pendingList) {
-            if (!c.isCompleted) {
-              c.completeError(StateError('Search worker exited unexpectedly'));
-            }
-          }
+        if (!_isClosing && (_pending.isNotEmpty || _pendingScans.isNotEmpty)) {
+          _failAllPending(StateError('Search worker exited unexpectedly'));
         }
       }
     });
@@ -245,6 +248,53 @@ class SearchWorker {
     return completer.future;
   }
 
+  Future<List<ScannedTaxonMatch>> resolveScannedCandidates({
+    required List<ScanLookupQuery> queries,
+    required bool hideNonSpecific,
+    required bool hideSubspecies,
+  }) {
+    if (queries.isEmpty) {
+      return Future.value(const []);
+    }
+    final port = _commandPort;
+    if (port == null || _isClosing) {
+      return Future.value(const []);
+    }
+    final id = _nextRequestId++;
+    final completer = Completer<List<ScannedTaxonMatch>>();
+    _pendingScans[id] = completer;
+
+    port.send(<String, Object?>{
+      'type': 'scan_resolve',
+      'id': id,
+      'queries': queries.map((q) => q.toWire()).toList(growable: false),
+      'hideNonSpecific': hideNonSpecific,
+      'hideSubspecies': hideSubspecies,
+    });
+    return completer.future;
+  }
+
+  void _failAllPending(Object error) {
+    if (_pending.isNotEmpty) {
+      final pendingList = _pending.values.toList();
+      _pending.clear();
+      for (final c in pendingList) {
+        if (!c.isCompleted) {
+          c.completeError(error);
+        }
+      }
+    }
+    if (_pendingScans.isNotEmpty) {
+      final pendingScanList = _pendingScans.values.toList();
+      _pendingScans.clear();
+      for (final c in pendingScanList) {
+        if (!c.isCompleted) {
+          c.completeError(error);
+        }
+      }
+    }
+  }
+
   Future<void> close() {
     _isClosing = true;
     _generation++;
@@ -286,6 +336,10 @@ class SearchWorker {
       if (!c.isCompleted) c.complete(const []);
     }
     _pending.clear();
+    for (final c in _pendingScans.values) {
+      if (!c.isCompleted) c.complete(const []);
+    }
+    _pendingScans.clear();
 
     final ready = _readyCompleter;
     _readyCompleter = null;
@@ -365,11 +419,13 @@ void _searchWorkerMain(_WorkerInit init) {
 
   final commandPort = ReceivePort();
   Map<String, Object?>? pendingSearch;
-  var drainScheduled = false;
+  Map<String, Object?>? pendingScan;
+  var drainSearchScheduled = false;
+  var drainScanScheduled = false;
   var isClosed = false;
 
   void drainPendingSearch() {
-    drainScheduled = false;
+    drainSearchScheduled = false;
     final msg = pendingSearch;
     pendingSearch = null;
     if (isClosed || msg == null) return;
@@ -417,6 +473,45 @@ void _searchWorkerMain(_WorkerInit init) {
     }
   }
 
+  void drainPendingScan() {
+    drainScanScheduled = false;
+    final msg = pendingScan;
+    pendingScan = null;
+    if (isClosed || msg == null) return;
+
+    final id = msg['id'] as int;
+    try {
+      final r = repo;
+      if (r == null) {
+        init.replyPort.send(<String, Object?>{
+          'type': 'scan_result',
+          'id': id,
+          'results': const <List<Object?>>[],
+        });
+        return;
+      }
+      final rawQueries = (msg['queries'] as List).cast<List<Object?>>();
+      final queries =
+          rawQueries.map(ScanLookupQuery.fromWire).toList(growable: false);
+      final results = r.resolveScannedCandidates(
+        queries,
+        hideNonSpecific: msg['hideNonSpecific'] as bool,
+        hideSubspecies: msg['hideSubspecies'] as bool,
+      );
+      init.replyPort.send(<String, Object?>{
+        'type': 'scan_result',
+        'id': id,
+        'results': results.map((x) => x.toWire()).toList(growable: false),
+      });
+    } catch (e) {
+      init.replyPort.send(<String, Object?>{
+        'type': 'scan_error',
+        'id': id,
+        'error': '$e',
+      });
+    }
+  }
+
   init.replyPort.send(commandPort.sendPort);
 
   commandPort.listen((message) {
@@ -425,12 +520,21 @@ void _searchWorkerMain(_WorkerInit init) {
 
     if (type == 'close') {
       isClosed = true;
-      final superseded = pendingSearch;
+      final supersededSearch = pendingSearch;
       pendingSearch = null;
-      if (superseded != null) {
+      if (supersededSearch != null) {
         init.replyPort.send(<String, Object?>{
           'type': 'result',
-          'id': superseded['id'] as int,
+          'id': supersededSearch['id'] as int,
+          'results': const <List<Object?>>[],
+        });
+      }
+      final supersededScan = pendingScan;
+      pendingScan = null;
+      if (supersededScan != null) {
+        init.replyPort.send(<String, Object?>{
+          'type': 'scan_result',
+          'id': supersededScan['id'] as int,
           'results': const <List<Object?>>[],
         });
       }
@@ -454,9 +558,27 @@ void _searchWorkerMain(_WorkerInit init) {
         });
       }
       pendingSearch = Map<String, Object?>.from(message);
-      if (!drainScheduled) {
-        drainScheduled = true;
+      if (!drainSearchScheduled) {
+        drainSearchScheduled = true;
         Timer.run(drainPendingSearch);
+      }
+      return;
+    }
+
+    if (type == 'scan_resolve') {
+      if (isClosed) return;
+      final superseded = pendingScan;
+      if (superseded != null) {
+        init.replyPort.send(<String, Object?>{
+          'type': 'scan_result',
+          'id': superseded['id'] as int,
+          'results': const <List<Object?>>[],
+        });
+      }
+      pendingScan = Map<String, Object?>.from(message);
+      if (!drainScanScheduled) {
+        drainScanScheduled = true;
+        Timer.run(drainPendingScan);
       }
     }
   });

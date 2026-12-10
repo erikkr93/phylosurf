@@ -8,16 +8,19 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'data/models.dart';
+import 'scanner/ocr_models.dart';
 import 'services/android_platform_bridge.dart';
+import 'services/android_scanner_bridge.dart';
+import 'services/cladogram_export_platform.dart';
 import 'services/kitten_model_manager.dart';
 import 'services/kitten_taxon_speech_service.dart';
 import 'services/macos_platform_bridge.dart';
 import 'services/taxon_speech_service.dart';
-import 'services/windows_platform_bridge.dart';
 import 'state/taxonomy_controller.dart';
 import 'utils/clipboard_helper.dart';
 import 'utils/external_links.dart';
 import 'utils/platform_shortcuts.dart';
+import 'widgets/camera_scanner_page.dart';
 import 'widgets/cladogram_export_dialog.dart';
 import 'widgets/desktop_search_popover.dart';
 import 'widgets/mobile_sheets.dart';
@@ -43,11 +46,13 @@ class NcbiTaxonomyApp extends StatelessWidget {
     this.controller,
     this.uriLauncher,
     this.speechService,
+    this.scannerOcrSource,
   });
 
   final TaxonomyController? controller;
   final Future<bool> Function(Uri uri)? uriLauncher;
   final TaxonSpeechService? speechService;
+  final LiveOcrSource? scannerOcrSource;
 
   ThemeData _buildTheme(
     Brightness brightness, {
@@ -120,6 +125,7 @@ class NcbiTaxonomyApp extends StatelessWidget {
         controller: controller,
         uriLauncher: uriLauncher,
         speechService: speechService,
+        scannerOcrSource: scannerOcrSource,
       ),
     );
   }
@@ -131,11 +137,13 @@ class TaxonomyHomePage extends StatefulWidget {
     this.controller,
     this.uriLauncher,
     this.speechService,
+    this.scannerOcrSource,
   });
 
   final TaxonomyController? controller;
   final Future<bool> Function(Uri uri)? uriLauncher;
   final TaxonSpeechService? speechService;
+  final LiveOcrSource? scannerOcrSource;
 
   @override
   State<TaxonomyHomePage> createState() => _TaxonomyHomePageState();
@@ -757,7 +765,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
         ): _copySelectedLineage,
         const SingleActivator(LogicalKeyboardKey.keyL, control: true): () =>
             _locateSelectedInTree(isWide: true),
-        if (WindowsPlatformBridge.isWindows)
+        if (CladogramExportPlatform.isSupported)
           const SingleActivator(LogicalKeyboardKey.keyE, control: true):
               _exportSelectedCladogramPdf,
         const SingleActivator(
@@ -894,6 +902,20 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       PlatformMenu(
         label: 'File',
         menus: [
+          PlatformMenuItemGroup(
+            members: [
+              PlatformMenuItem(
+                label: 'Export Cladogram…',
+                shortcut: const SingleActivator(
+                  LogicalKeyboardKey.keyE,
+                  meta: true,
+                ),
+                onSelected: hasDb && hasSelection && !isSyncing && isCurrentRoute
+                    ? _exportSelectedCladogramPdf
+                    : null,
+              ),
+            ],
+          ),
           if (dbPath.isNotEmpty)
             PlatformMenuItemGroup(
               members: [
@@ -1582,6 +1604,13 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       ),
       actions: [
         if (_controller.hasDatabase) ...[
+          if (isAndroidScannerSupported)
+            IconButton(
+              key: const ValueKey('mobile_appbar_scanner_button'),
+              tooltip: 'Scan Latin names with camera',
+              icon: const Icon(Icons.document_scanner_outlined),
+              onPressed: _openCameraScanner,
+            ),
           IconButton(
             key: const ValueKey('mobile_appbar_filter_button'),
             tooltip: 'Filters',
@@ -1698,7 +1727,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
               onAskGemini: _askGeminiForTaxon,
               onOpenNcbiTaxonomy: _openNcbiTaxonomy,
               onShareTaxon: _shareTaxon,
-              onExportPdf: WindowsPlatformBridge.isWindows
+              onExportPdf: CladogramExportPlatform.isSupported
                   ? _openExportPdfDialog
                   : null,
             ),
@@ -1966,7 +1995,16 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
                             _controller.setQuery('');
                           },
                         )
-                      : null,
+                      : isAndroidScannerSupported
+                          ? IconButton(
+                              key: const ValueKey(
+                                'mobile_search_scanner_button',
+                              ),
+                              tooltip: 'Scan Latin names with camera',
+                              icon: const Icon(Icons.document_scanner_outlined),
+                              onPressed: _openCameraScanner,
+                            )
+                          : null,
                   isDense: true,
                   border: const OutlineInputBorder(),
                 ),
@@ -2265,6 +2303,28 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     _scrollTreeToTaxon(taxId);
   }
 
+  Future<void> _openCameraScanner() async {
+    if (!_controller.hasDatabase) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final selection = await Navigator.of(context).push<ScannerSelection>(
+      MaterialPageRoute<ScannerSelection>(
+        builder: (ctx) => CameraScannerPage(
+          controller: _controller,
+          ocrSource: widget.scannerOcrSource,
+        ),
+      ),
+    );
+    if (!mounted || selection == null) return;
+    if (selection.locateInTreeOnly) {
+      _locateTaxonInTreeFromMobile(selection.taxId);
+    } else {
+      setState(() => _mobileTabIndex = 0);
+      _controller.revealTaxon(selection.taxId, clearSearch: false);
+      _scrollTreeToTaxon(selection.taxId);
+      _openInspectorSheet();
+    }
+  }
+
   void _openInspectorSheet() {
     showTaxonInspectorSheet(
       context: context,
@@ -2276,6 +2336,9 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       onOpenNcbiTaxonomy: _openNcbiTaxonomy,
       onShareTaxon: _shareTaxon,
       onLocateInTree: _locateTaxonInTreeFromMobile,
+      onExportPdf: CladogramExportPlatform.isSupported
+          ? _openExportPdfDialog
+          : null,
     );
   }
 
@@ -2298,6 +2361,9 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       onOpenNcbiTaxonomy: () => _openNcbiTaxonomy(context, taxon.taxId),
       onLocateInTree: includeLocateInTree
           ? () => _locateTaxonInTreeFromMobile(taxon.taxId)
+          : null,
+      onExportPdf: CladogramExportPlatform.isSupported
+          ? () => _openExportPdfDialog(context, taxon)
           : null,
     );
   }
@@ -2349,7 +2415,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
               _revealAndScroll(taxon.taxId, clearSearch: false);
             }
           : null,
-      onExportPdf: WindowsPlatformBridge.isWindows
+      onExportPdf: CladogramExportPlatform.isSupported
           ? () => _openExportPdfDialog(context, taxon)
           : null,
       onPronounce: () => _toggleSpeakTaxon(context, taxon.scientificName),
@@ -2361,7 +2427,7 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
   }
 
   void _exportSelectedCladogramPdf() {
-    if (!WindowsPlatformBridge.isWindows || !_controller.hasDatabase) return;
+    if (!CladogramExportPlatform.isSupported || !_controller.hasDatabase) return;
     final selected = _controller.selectedDetails?.node;
     if (selected == null) return;
     unawaited(_openExportPdfDialog(context, selected));
@@ -2372,6 +2438,23 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
     TaxonNode taxon,
   ) async {
     if (_isExportDialogOpen || !_controller.hasDatabase) return;
+    if (_controller.isSyncing) {
+      final messenger =
+          (feedbackContext.mounted
+              ? ScaffoldMessenger.maybeOf(feedbackContext)
+              : null) ??
+          ScaffoldMessenger.maybeOf(context);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Please wait for the database update to finish before exporting.',
+            ),
+          ),
+        );
+      return;
+    }
     _isExportDialogOpen = true;
     try {
       final result = await showCladogramExportDialog(
@@ -2382,7 +2465,12 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
       if (result == null || !mounted) return;
       final kb = (result.byteCount / 1024).ceil();
       final formatTag = result.format.name.toUpperCase();
-      final messenger = ScaffoldMessenger.maybeOf(context);
+      final messenger =
+          (feedbackContext.mounted
+              ? ScaffoldMessenger.maybeOf(feedbackContext)
+              : null) ??
+          ScaffoldMessenger.maybeOf(context);
+      final actionLabel = CladogramExportPlatform.postExportActionLabel;
       messenger
         ?..hideCurrentSnackBar()
         ..showSnackBar(
@@ -2390,14 +2478,27 @@ class _TaxonomyHomePageState extends State<TaxonomyHomePage> {
             content: Text(
               'Exported cladogram $formatTag ($kb KB · ${result.stats.tipCount} tips)',
             ),
-            action: SnackBarAction(
-              label: 'Show in Folder',
-              onPressed: () {
-                unawaited(
-                  WindowsPlatformBridge.revealInExplorer(result.outputPath),
-                );
-              },
-            ),
+            action: actionLabel.isNotEmpty
+                ? SnackBarAction(
+                    label: actionLabel,
+                    onPressed: () {
+                      if (CladogramExportPlatform.isAndroid) {
+                        unawaited(
+                          CladogramExportPlatform.openExportedFile(
+                            result.outputPath,
+                            format: result.format,
+                          ),
+                        );
+                      } else {
+                        unawaited(
+                          CladogramExportPlatform.revealExportedFile(
+                            result.outputPath,
+                          ),
+                        );
+                      }
+                    },
+                  )
+                : null,
           ),
         );
     } finally {

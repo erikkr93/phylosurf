@@ -10,6 +10,7 @@ import 'package:ncbi_taxonomy_explorer/services/macos_platform_bridge.dart';
 import 'package:ncbi_taxonomy_explorer/services/taxon_speech_service.dart';
 import 'package:ncbi_taxonomy_explorer/state/taxonomy_controller.dart';
 import 'package:ncbi_taxonomy_explorer/utils/external_links.dart';
+import 'package:ncbi_taxonomy_explorer/widgets/cladogram_export_dialog.dart';
 import 'package:ncbi_taxonomy_explorer/widgets/taxon_inspector_view.dart';
 import 'package:ncbi_taxonomy_explorer/widgets/tree_pan_surface.dart';
 
@@ -1013,6 +1014,15 @@ void main() {
       'Help',
     ]);
 
+    // Verify File menu includes Export Cladogram…
+    final fileMenu = topMenus.firstWhere((m) => m['label'] == 'File');
+    final fileItems = (fileMenu['children'] as List<Object?>)
+        .cast<Map<Object?, Object?>>()
+        .map((m) => m['label'])
+        .whereType<String>()
+        .toList();
+    expect(fileItems, contains('Export Cladogram…'));
+
     // Verify Edit menu includes Undo, Redo, Cut, Copy, Paste, Select All.
     final editMenu = topMenus.firstWhere((m) => m['label'] == 'Edit');
     final editItems = (editMenu['children'] as List<Object?>)
@@ -1038,10 +1048,15 @@ void main() {
     await tester.pump();
     expect(menuSetCalls.length, menuCallsBeforeScroll);
 
-    // Verify canonical Apple HIG tooltips (⇧⌘B, ⇧⌘E, Settings (⌘,)).
+    // Verify canonical Apple HIG tooltips (⇧⌘B, ⇧⌘E, Settings (⌘,), Export PDF (⌘E)).
     expect(find.byTooltip('Bookmarks & Recently Viewed (⇧⌘B)'), findsOneWidget);
     expect(find.byTooltip('Settings (⌘,)'), findsOneWidget);
     expect(find.byTooltip('Collapse all branches (⇧⌘E)'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('inspector_export_pdf_chip')),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('Export cladogram as PDF (⌘E)'), findsOneWidget);
 
     // Selecting Homo sapiens updates the native macOS window title!
     controller.revealTaxon(9606, clearSearch: false);
@@ -1360,5 +1375,65 @@ void main() {
     await tester.pumpAndSettle();
     expect(pInTreeHandled, isTrue);
     expect(speechService.spoken, ['Homo sapiens']);
+  });
+
+  testWidgets(
+      'Android (360x780): Inspector sheet and Search quick-actions open CladogramExportDialog',
+      (WidgetTester tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final repo = _buildBasicRepo();
+    final controller = TaxonomyController(repository: repo);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(NcbiTaxonomyApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // Open Taxon Inspector bottom sheet and verify Export PDF chip opens dialog.
+    await tester.tap(find.byKey(const ValueKey('mobile_mini_bar_inspect_button')));
+    await tester.pumpAndSettle();
+    final exportChip = find.byKey(const ValueKey('inspector_export_pdf_chip'));
+    expect(exportChip, findsOneWidget);
+    await tester.ensureVisible(exportChip);
+    await tester.tap(exportChip);
+    await tester.pumpAndSettle();
+    expect(find.byType(CladogramExportDialog), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Close export dialog and Inspector bottom sheet.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(CladogramExportDialog),
+        matching: find.byIcon(Icons.close),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(CladogramExportDialog), findsNothing);
+    Navigator.of(tester.element(find.byType(TaxonInspectorView))).pop();
+    await tester.pumpAndSettle();
+
+    // Switch to Search tab, search Homo, long-press result -> Quick Actions sheet.
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('mobile_search_field')),
+      'Homo',
+    );
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pumpAndSettle();
+
+    await tester.longPress(find.text('Homo sapiens').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Export cladogram (PDF / SVG)'), findsOneWidget);
+
+    await tester.tap(find.text('Export cladogram (PDF / SVG)'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CladogramExportDialog), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -27,6 +27,11 @@ class CladogramPreviewPainter extends CustomPainter {
   static CladogramScene? _cachedScene;
   static _CachedPreviewGeometry? _cachedGeometry;
 
+  static void clearCache() {
+    _cachedScene = null;
+    _cachedGeometry = null;
+  }
+
   static _CachedPreviewGeometry _geometryFor(CladogramScene scene) {
     if (identical(_cachedScene, scene) && _cachedGeometry != null) {
       return _cachedGeometry!;

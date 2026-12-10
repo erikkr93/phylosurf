@@ -49,6 +49,10 @@ Future<void> showTaxonInspectorSheet({
     TaxonDetails details,
   ) onShareTaxon,
   required void Function(int taxId) onLocateInTree,
+  Future<void> Function(
+    BuildContext feedbackContext,
+    TaxonNode taxon,
+  )? onExportPdf,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -65,6 +69,7 @@ Future<void> showTaxonInspectorSheet({
         onAskGemini: onAskGemini,
         onOpenNcbiTaxonomy: onOpenNcbiTaxonomy,
         onShareTaxon: onShareTaxon,
+        onExportPdf: onExportPdf,
         onLocateInTree: (taxId) {
           Navigator.of(sheetContext).pop();
           onLocateInTree(taxId);
@@ -86,6 +91,7 @@ class _TaxonInspectorSheetHost extends StatefulWidget {
     required this.onShareTaxon,
     required this.onLocateInTree,
     required this.onClose,
+    this.onExportPdf,
   });
 
   final TaxonomyController controller;
@@ -112,6 +118,10 @@ class _TaxonInspectorSheetHost extends StatefulWidget {
   ) onShareTaxon;
   final void Function(int taxId) onLocateInTree;
   final VoidCallback onClose;
+  final Future<void> Function(
+    BuildContext feedbackContext,
+    TaxonNode taxon,
+  )? onExportPdf;
 
   @override
   State<_TaxonInspectorSheetHost> createState() =>
@@ -191,6 +201,7 @@ class _TaxonInspectorSheetHostState extends State<_TaxonInspectorSheetHost> {
                   onAskGemini: widget.onAskGemini,
                   onOpenNcbiTaxonomy: widget.onOpenNcbiTaxonomy,
                   onShareTaxon: widget.onShareTaxon,
+                  onExportPdf: widget.onExportPdf,
                 );
               },
             ),
@@ -1275,8 +1286,9 @@ class _TaxonInspectorViewState extends State<TaxonInspectorView> {
               Builder(
                 builder: (btnContext) => ActionChip(
                   key: const ValueKey('inspector_export_pdf_chip'),
-                  tooltip:
-                      'Export cladogram as PDF (${formatPlatformShortcut('E', primary: true)})',
+                  tooltip: isDesktopPlatform
+                      ? 'Export cladogram as PDF (${formatPlatformShortcut('E', primary: true)})'
+                      : 'Export cladogram as PDF',
                   avatar: const Icon(Icons.picture_as_pdf_outlined, size: 15),
                   label: const Text('Export PDF'),
                   visualDensity: VisualDensity.compact,
